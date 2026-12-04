@@ -107,7 +107,7 @@ function paint(cv) {
   // Future region
   if (o.nowT && o.nowT < o.x1) {
     const nx = Math.max(pl, X(o.nowT));
-    c.fillStyle = 'rgba(255,255,255,0.03)';
+    c.fillStyle = css.getPropertyValue('--shade').trim() || 'rgba(255,255,255,0.03)';
     c.fillRect(nx, pt, pl + W - nx, H);
   }
 
@@ -213,7 +213,7 @@ function paint(cv) {
     const bw = Math.max(...lines.map((l) => c.measureText(l).width)) + 14;
     const bh = lines.length * 16 + 8;
     let bx = x + 8; if (bx + bw > w - 2) bx = x - 8 - bw;
-    c.fillStyle = 'rgba(15,17,21,0.92)';
+    c.fillStyle = css.getPropertyValue('--card').trim() || '#181b22';
     c.strokeStyle = gridCol;
     roundRect(c, bx, pt + 2, bw, bh, 6); c.fill(); c.stroke();
     c.fillStyle = textCol; c.textAlign = 'left';

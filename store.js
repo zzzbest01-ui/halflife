@@ -14,11 +14,12 @@ export function defaults() {
       overrides: {},      // per-med { halfLifeH, tmaxH, F }
       goalKg: null,
       lastBackup: null,
+      theme: 'system',   // system | dark | light
     },
     shots: [],     // { id, t, med, doseMg, site, vialId, notes }
     weights: [],   // { id, t, kg }
     checkins: [],  // { id, date:'YYYY-MM-DD', t, scores:{...}, notes }
-    vials: [],     // { id, name, med, conc, volume, opened, useBy, done }
+    vials: [],     // supplies: { id, kind:'vial', name, med, conc, volume, opened, useBy, done } or { kind:'pen', doseMg, doses, ... }
     plan: [],      // { id, med, t, doseMg }  dose to use from date t onward
   };
 }
@@ -58,6 +59,7 @@ function clean(s) {
       overrides,
       goalKg: pos(st.goalKg),
       lastBackup: pos(st.lastBackup),
+      theme: ['system', 'dark', 'light'].includes(st.theme) ? st.theme : 'system',
     },
     shots: arr(s.shots).filter((x) => num(x.t) && pos(x.doseMg) && med(x.med))
       .map((x) => ({ id: id(x.id), t: x.t, med: x.med, doseMg: x.doseMg, site: optId(x.site), vialId: optId(x.vialId), notes: str(x.notes) })),
@@ -70,8 +72,9 @@ function clean(s) {
       const [y, m, dd] = x.date.split('-').map(Number);
       return { id: id(x.id), date: x.date, t: num(x.t) ?? new Date(y, m - 1, dd, 12).getTime(), scores, notes: str(x.notes) };
     }),
-    vials: arr(s.vials).filter((x) => pos(x.conc) && pos(x.volume)).map((x) => ({
-      id: id(x.id), name: str(x.name, 80), med: med(x.med) || 'tirzepatide', conc: x.conc, volume: x.volume,
+    vials: arr(s.vials).filter((x) => (x.kind === 'pen' ? pos(x.doseMg) && Number.isInteger(x.doses) && x.doses >= 1 : pos(x.conc) && pos(x.volume))).map((x) => ({
+      id: id(x.id), name: str(x.name, 80), med: med(x.med) || 'tirzepatide',
+      ...(x.kind === 'pen' ? { kind: 'pen', doseMg: x.doseMg, doses: Math.min(x.doses, 100) } : { kind: 'vial', conc: x.conc, volume: x.volume }),
       opened: num(x.opened), useBy: num(x.useBy), done: !!x.done,
     })),
     plan: arr(s.plan).filter((x) => num(x.t) && pos(x.doseMg) && med(x.med)).map((x) => ({ id: id(x.id), med: x.med, t: x.t, doseMg: x.doseMg })),

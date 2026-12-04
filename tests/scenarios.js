@@ -33,7 +33,10 @@ export function scenarios() {
     vials: [{ id: 'v', conc: '<img>', volume: 2, med: 'x' }, { id: 'v2', name: 'ok', conc: 10, volume: 2, med: 'zzz' }],
     weights: [{ id: 'w', t: now, kg: 'heavy' }], checkins: [{ id: 'c', date: 'yesterday' }], plan: 'no' };
   S.oldPlanStep = { ...base(), shots: [shot('a', now - 3 * DAY, 7.5)], plan: [{ id: 'p', med: 'tirzepatide', t: now - 60 * DAY, doseMg: 5 }] };
-  S.goalAbove = { ...base(), weights: [{ id: 'w1', t: now - 10 * DAY, kg: 80 }, { id: 'w2', t: now, kg: 79 }], settings: { ...base().settings, goalKg: 90 } };
+  S.penSupply = { ...base(), shots: [shot('a', now - 6 * DAY, 7.5, { vialId: 'p' })], vials: [{ id: 'p', kind: 'pen', name: 'KwikPen', med: 'tirzepatide', doseMg: 7.5, doses: 4, opened: now - 6 * DAY, useBy: null, done: false }] };
+  S.outOfSupply = { ...base(), shots: [0, 1, 2, 3].map((i) => shot('s' + i, now - (4 - i) * 7 * DAY, 5, { vialId: 'p' })), vials: [{ id: 'p', kind: 'pen', name: 'Box', med: 'tirzepatide', doseMg: 5, doses: 4, opened: now - 30 * DAY, useBy: null, done: false }] };
+  S.lightTheme = { ...base(), settings: { ...base().settings, theme: 'light' }, shots: [shot('a', now - 3 * DAY)], weights: [{ id: 'w', t: now, kg: 90 }] };
+  S.goalAbove ={ ...base(), weights: [{ id: 'w1', t: now - 10 * DAY, kg: 80 }, { id: 'w2', t: now, kg: 79 }], settings: { ...base().settings, goalKg: 90 } };
   return S;
 }
 

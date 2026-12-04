@@ -1,6 +1,7 @@
 import { MEDS, model, levelAt, series, steadyStateAt, peakBetween } from './pk.js';
 import { drawChart, niceMax } from './chart.js';
 import * as store from './store.js';
+import * as csvIn from './importcsv.js';
 
 const HOUR = 36e5, DAY = 864e5;
 const $ = (s, r = document) => r.querySelector(s);
@@ -45,6 +46,22 @@ const toDateInput = (t) => toLocalInput(t).slice(0, 10);
 const fromDateInput = (s, hour = 12) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d, hour).getTime(); };
 const startOfDay = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
 const calDays = (a, b) => Math.round((startOfDay(b) - startOfDay(a)) / DAY);
+
+// Theme colours, read from the CSS so charts and drawings follow light/dark.
+const col = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+function alpha(hex, a) {
+  const m = hex.match(/^#([0-9a-f]{6})$/i);
+  if (!m) return hex;
+  const n = parseInt(m[1], 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
+function applyTheme() {
+  const pref = state.settings.theme || 'system';
+  const t = pref === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : pref;
+  document.documentElement.dataset.theme = t;
+  document.querySelector('meta[name=theme-color]').content = t === 'light' ? '#f3f5f8' : '#0f1115';
+}
 
 const LB = 2.20462;
 const wUnit = () => state.settings.weightUnit;
@@ -149,9 +166,35 @@ function suggestSite() {
 }
 
 function vialUsedMl(v, exceptId) {
+  if (isPen(v)) return 0;
   return state.shots.filter((s) => s.vialId === v.id && s.id !== exceptId).reduce((sum, s) => sum + s.doseMg / v.conc, 0);
 }
 const activeVials = () => state.vials.filter((v) => !v.done);
+const isPen = (v) => v?.kind === 'pen';
+const penUsed = (v, exceptId) => state.shots.filter((s) => s.vialId === v.id && s.id !== exceptId).length;
+
+// Whole doses of `dose` mg left in a vial or pen.
+function dosesLeft(v, dose, exceptId) {
+  if (isPen(v)) return Math.max(0, v.doses - penUsed(v, exceptId));
+  return Math.max(0, Math.floor((v.volume - vialUsedMl(v, exceptId)) * v.conc / dose + 1e-9));
+}
+
+// How many more shots the open supplies cover for the tracked drug, and the date of the last one.
+function supplyStatus() {
+  const items = state.vials.filter((v) => !v.done && v.med === medKey());
+  if (!items.length) return null;
+  const last = lastShot();
+  const dose = last ? plannedDose(nextDue(), last.doseMg) : medCfg().doses[0];
+  const n = items.reduce((sum, v) => sum + dosesLeft(v, dose), 0);
+  const first = last ? Math.max(nextDue(), Date.now()) : Date.now();
+  return { n, dose: items.some((v) => !isPen(v)) ? dose : null, lastT: n ? addDays(first, (n - 1) * state.settings.intervalDays) : null };
+}
+
+// Which supply a new shot most likely comes from.
+function defaultSupply(med, dose) {
+  const open = state.vials.filter((v) => !v.done && v.med === med && dosesLeft(v, dose) > 0);
+  return (open.find((v) => isPen(v) && v.doseMg === dose) || open.find((v) => !isPen(v)) || open[0])?.id || '';
+}
 
 // ---------- navigation ----------
 function setTab(t) {
@@ -210,6 +253,8 @@ function renderHome(view) {
   const site = suggestSite();
   const today = toDateInput(now);
   const checkedIn = state.checkins.some((c) => c.date === today);
+  const sup = supplyStatus();
+  const supLow = sup && sup.n <= 2 ? sup : null;
 
   view.innerHTML = `
     ${overdue ? `<div class="card alert spread"><div><b>Shot due</b><div class="small muted">Was due ${fmtDT(due)} (${relTime(now - due)} ago)</div></div><button class="primary" id="dueLog">Log</button></div>` : ''}
@@ -244,6 +289,7 @@ function renderHome(view) {
           </div>
         </div>
         ${!checkedIn ? `<div class="card spread" style="margin-top:12px"><div><b>How are you feeling today?</b><div class="small muted">A 10-second check-in builds your side-effect pattern.</div></div><button class="secondary" id="doCheck">Check in</button></div>` : ''}
+        ${supLow ? `<div class="card alert spread" style="margin-top:12px"><div><b>${supLow.n ? `${supLow.n} shot${supLow.n === 1 ? '' : 's'} of supply left` : 'Out of supply'}</b><div class="small muted">${supLow.n ? `Enough through ${fmtDate(supLow.lastT, { weekday: 'short' })}. Time to reorder.` : 'Your open vials and pens are used up in the log.'}</div></div><button class="secondary" id="goSup">Supplies</button></div>` : ''}
         ${needsBackup() ? `<div class="card spread" style="margin-top:12px"><div><b>Back up your log</b><div class="small muted">${state.settings.lastBackup ? `Last backup ${fmtDate(state.settings.lastBackup)}` : 'No backup yet'}. Your entries live only on this phone.</div></div><button class="secondary" id="doBackup">Back up</button></div>` : ''}
         <button class="primary wide" id="logShot" style="margin-top:12px">Log shot</button>
       </div>
@@ -256,6 +302,7 @@ function renderHome(view) {
   $('#addW') && ($('#addW').onclick = () => weightSheet());
   $('#doCheck') && ($('#doCheck').onclick = () => checkinSheet());
   $('#doBackup') && ($('#doBackup').onclick = backupNow);
+  $('#goSup') && ($('#goSup').onclick = () => setTab('supplies'));
 }
 
 function levelChart(cv, shots, fut, x0, x1, p, extra = {}) {
@@ -265,15 +312,15 @@ function levelChart(cv, shots, fut, x0, x1, p, extra = {}) {
   const past = series(shots, x0, Math.min(now, x1), Math.max(2, Math.round(n * Math.max(0, Math.min(now, x1) - x0) / (x1 - x0))), p);
   const future = now < x1 ? series(all, Math.max(now, x0), x1, Math.max(2, Math.round(n * (x1 - Math.max(now, x0)) / (x1 - x0))), p) : [];
   const maxV = Math.max(0.1, ...past.map((d) => d[1]), ...future.map((d) => d[1]), ...(extra.yMax ? [extra.yMax] : []));
-  const markers = all.filter((s) => s.t >= x0 && s.t <= x1).map((s) => ({ t: s.t, color: '#3dd6c6', faded: s.projected }));
+  const markers = all.filter((s) => s.t >= x0 && s.t <= x1).map((s) => ({ t: s.t, color: col('--accent'), faded: s.projected }));
   drawChart(cv, {
     x0, x1, nowT: now,
     yL: { min: 0, max: niceMax(maxV * 1.08), fmt: (v) => `${+v.toFixed(1)}` },
     yR: extra.yR,
     series: [
       ...(extra.before || []),
-      { pts: past, color: '#3dd6c6', fill: 'rgba(61,214,198,0.30)', width: 2.2 },
-      { pts: future, color: '#3dd6c6', dash: [5, 5], alpha: 0.8, width: 2 },
+      { pts: past, color: col('--accent'), fill: alpha(col('--accent'), 0.3), width: 2.2 },
+      { pts: future, color: col('--accent'), dash: [5, 5], alpha: 0.8, width: 2 },
       ...(extra.after || []),
     ],
     markers,
@@ -314,7 +361,7 @@ function renderHistory(view) {
       const prev = shotsAsc.filter((x) => x.med === s.med && x.t < s.t).at(-1);
       ic = '<div class="ic shot">💉</div>';
       t1 = `${fmtDose(s.doseMg)} ${MEDS[s.med]?.name.toLowerCase() || ''}`;
-      t2 = [siteName(s.site), v ? `${(s.doseMg / v.conc * 100).toFixed(1)} units` : '', prev ? `${((s.t - prev.t) / DAY).toFixed(1)} days after last` : '', s.notes].filter(Boolean).map(esc).join(' · ');
+      t2 = [siteName(s.site), v ? (isPen(v) ? (v.name || 'pen') : `${(s.doseMg / v.conc * 100).toFixed(1)} units`) : '', prev ? `${((s.t - prev.t) / DAY).toFixed(1)} days after last` : '', s.notes].filter(Boolean).map(esc).join(' · ');
     } else if (it.kind === 'weight') {
       ic = '<div class="ic weight">⚖</div>'; t1 = fmtW(it.o.kg); t2 = 'Weight';
     } else {
@@ -411,12 +458,12 @@ function renderTrends(view) {
     // Level drawn on the right axis behind the weight dots.
     drawChart($('#wChart'), {
       x0, x1: now + DAY, nowT: null,
-      yL: { min: wMin, max: wMax, fmt: (v) => `${Math.round(v)}`, color: '#f5b450' },
-      yR: { min: 0, max: lvMax, fmt: (v) => `${+v.toFixed(1)}`, color: '#3dd6c6' },
+      yL: { min: wMin, max: wMax, fmt: (v) => `${Math.round(v)}`, color: col('--weight') },
+      yR: { min: 0, max: lvMax, fmt: (v) => `${+v.toFixed(1)}`, color: col('--accent') },
       series: [
-        { pts: lv, axis: 'R', color: '#3dd6c6', alpha: 0.35, width: 1.5, noDot: true },
-        ...(state.settings.goalKg ? [{ pts: [[x0, toDisp(state.settings.goalKg)], [now + DAY, toDisp(state.settings.goalKg)]], color: '#6fd08c', dash: [3, 4], width: 1, noDot: true }] : []),
-        { pts: wv, kind: 'dots', color: '#f5b450', r: 3.5, join: true },
+        { pts: lv, axis: 'R', color: col('--accent'), alpha: 0.35, width: 1.5, noDot: true },
+        ...(state.settings.goalKg ? [{ pts: [[x0, toDisp(state.settings.goalKg)], [now + DAY, toDisp(state.settings.goalKg)]], color: col('--ok'), dash: [3, 4], width: 1, noDot: true }] : []),
+        { pts: wv, kind: 'dots', color: col('--weight'), r: 3.5, join: true },
       ],
       scrub: (t) => {
         const near = wIn.reduce((b, w) => (Math.abs(w.t - t) < Math.abs((b?.t ?? Infinity) - t) ? w : b), null);
@@ -467,22 +514,33 @@ function renderSymptoms(el, shots, p) {
 
 // ---------- supplies ----------
 function syringeSVG(units) {
+  const muted = col('--muted'), line = col('--grid'), acc = col('--accent');
   const u = Math.max(0, Math.min(100, units));
   const x0 = 20, x1 = 300, w = x1 - x0;
   let ticks = '';
   for (let i = 0; i <= 100; i += 5) {
     const x = x0 + (i / 100) * w;
-    ticks += `<line x1="${x}" y1="14" x2="${x}" y2="${i % 10 ? 21 : 26}" stroke="#8b93a3" stroke-width="1"/>`;
-    if (i % 20 === 0) ticks += `<text x="${x}" y="48" fill="#8b93a3" font-size="10" text-anchor="middle">${i}</text>`;
+    ticks += `<line x1="${x}" y1="14" x2="${x}" y2="${i % 10 ? 21 : 26}" stroke="${muted}" stroke-width="1"/>`;
+    if (i % 20 === 0) ticks += `<text x="${x}" y="48" fill="${muted}" font-size="10" text-anchor="middle">${i}</text>`;
   }
-  return `<svg class="syringe" viewBox="0 0 330 54"><rect x="${x0}" y="10" width="${w}" height="24" rx="4" fill="none" stroke="#2a2f3a" stroke-width="2"/>
-    <rect x="${x0}" y="12" width="${(u / 100) * w}" height="20" fill="rgba(61,214,198,0.45)"/>
-    ${ticks}<line x1="${x0 + (u / 100) * w}" y1="6" x2="${x0 + (u / 100) * w}" y2="38" stroke="#3dd6c6" stroke-width="3"/>
-    <rect x="${x1}" y="18" width="24" height="8" fill="#2a2f3a"/><line x1="4" y1="22" x2="${x0}" y2="22" stroke="#8b93a3" stroke-width="2"/></svg>`;
+  return `<svg class="syringe" viewBox="0 0 330 54"><rect x="${x0}" y="10" width="${w}" height="24" rx="4" fill="none" stroke="${line}" stroke-width="2"/>
+    <rect x="${x0}" y="12" width="${(u / 100) * w}" height="20" fill="${alpha(acc, 0.4)}"/>
+    ${ticks}<line x1="${x0 + (u / 100) * w}" y1="6" x2="${x0 + (u / 100) * w}" y2="38" stroke="${acc}" stroke-width="3"/>
+    <rect x="${x1}" y="18" width="24" height="8" fill="${line}"/><line x1="4" y1="22" x2="${x0}" y2="22" stroke="${muted}" stroke-width="2"/></svg>`;
 }
 
 function drawInfo(dose, vial, exceptId) {
   if (!vial || !(dose > 0)) return '';
+  if (isPen(vial)) {
+    const left = vial.doses - penUsed(vial, exceptId);
+    const off = Math.abs(dose - vial.doseMg) > 1e-9;
+    return `<div class="draw ${left <= 0 || off ? 'warn' : ''}">
+      <div class="spread"><div><div class="v">Dose ${Math.min(vial.doses, penUsed(vial, exceptId) + 1)} of ${vial.doses}</div><div class="small muted">from this ${fmtDose(vial.doseMg)} pen</div></div>
+      <div class="small muted" style="text-align:right">${Math.max(0, left - 1)} left after</div></div>
+      ${left <= 0 ? '<div class="small" style="color:var(--warn)">This pen is already used up by the log. Pick another pen, or mark this one finished.</div>' : ''}
+      ${off ? `<div class="small" style="color:var(--warn)">This pen gives ${fmtDose(vial.doseMg)} per dose, not ${fmtDose(dose)}.</div>` : ''}
+    </div>`;
+  }
   const ml = dose / vial.conc, units = ml * 100;
   const left = vial.volume - vialUsedMl(vial, exceptId);
   const short = ml > left + 1e-9;
@@ -500,18 +558,18 @@ function siteMap(el, { selected, onPick } = {}) {
   const lastUse = {};
   for (const s of state.shots) if (!lastUse[s.site] || s.t > lastUse[s.site]) lastUse[s.site] = s.t;
   const sug = suggestSite();
-  const col = (id) => {
+  const siteCol = (id) => {
     const t = lastUse[id];
-    if (!t) return '#4a5263';
+    if (!t) return col('--never');
     const d = (now - t) / DAY;
-    return d < 7 ? '#f06b8b' : d < 14 ? '#f5b450' : '#6fd08c';
+    return d < 7 ? col('--warn') : d < 14 ? col('--weight') : col('--ok');
   };
   const spots = SITES.map((s) => `
     ${s.id === sug ? `<circle class="ring" cx="${s.x}" cy="${s.y}" r="11"/>` : ''}
-    <circle class="spot ${s.id === selected ? 'sel' : ''}" data-id="${s.id}" cx="${s.x}" cy="${s.y}" r="11" fill="${col(s.id)}"><title>${s.name}</title></circle>`).join('');
+    <circle class="spot ${s.id === selected ? 'sel' : ''}" data-id="${s.id}" cx="${s.x}" cy="${s.y}" r="11" fill="${siteCol(s.id)}"><title>${s.name}</title></circle>`).join('');
   el.innerHTML = `<div class="sitemap">
     <svg viewBox="0 0 200 300" role="img" aria-label="Injection sites">
-      <text x="30" y="16" fill="#8b93a3" font-size="13">L</text><text x="164" y="16" fill="#8b93a3" font-size="13">R</text>
+      <text x="30" y="16" fill="${col('--muted')}" font-size="13">L</text><text x="164" y="16" fill="${col('--muted')}" font-size="13">R</text>
       <g class="body">
         <circle cx="100" cy="30" r="18"/>
         <path d="M68 54 Q100 46 132 54 L140 120 L136 192 L64 192 L60 120 Z"/>
@@ -525,10 +583,10 @@ function siteMap(el, { selected, onPick } = {}) {
     <div class="key">
       <div id="siteLabel"><b>${esc(siteName(selected || sug))}</b></div>
       <div class="small muted" id="siteWhen"></div>
-      <div style="margin-top:10px" class="small"><span class="dot" style="background:#f06b8b"></span>under 1 week</div>
-      <div class="small"><span class="dot" style="background:#f5b450"></span>1–2 weeks</div>
-      <div class="small"><span class="dot" style="background:#6fd08c"></span>rested 2+ weeks</div>
-      <div class="small"><span class="dot" style="background:#4a5263"></span>never used</div>
+      <div style="margin-top:10px" class="small"><span class="dot" style="background:var(--warn)"></span>under 1 week</div>
+      <div class="small"><span class="dot" style="background:var(--weight)"></span>1–2 weeks</div>
+      <div class="small"><span class="dot" style="background:var(--ok)"></span>rested 2+ weeks</div>
+      <div class="small"><span class="dot" style="background:var(--never)"></span>never used</div>
       <div class="small muted" style="margin-top:6px">Ring = suggested next. L/R are your left and right.</div>
     </div>
   </div>`;
@@ -550,8 +608,19 @@ function renderSupplies(view) {
   const last = lastShot();
   const nextDoseTracked = last ? plannedDose(nextDue(), last.doseMg) : medCfg().doses[0];
   const nextDose = nextDoseTracked;
+  const sup = supplyStatus();
   const vialCards = vials.map((v) => {
     const nextDose = v.med === medKey() ? nextDoseTracked : defaultDose(v.med);
+    const expiredP = v.useBy && v.useBy < Date.now();
+    if (isPen(v)) {
+      const left = Math.max(0, v.doses - penUsed(v));
+      return `<div class="card ${v.done ? '' : 'okline'}" data-vial="${v.id}" style="cursor:pointer;${v.done ? 'opacity:.55' : ''}">
+        <div class="spread"><b>${esc(v.name || 'Pen')}</b><span class="small muted">${v.done ? 'Finished' : expiredP ? '<span style="color:var(--warn)">Past use-by</span>' : v.useBy ? 'Use by ' + fmtDate(v.useBy) : ''}</span></div>
+        <div class="small muted">Pen · ${fmtDose(v.doseMg)} per dose · ${MEDS[v.med]?.name || ''}${v.opened ? ' · opened ' + fmtDate(v.opened) : ''}</div>
+        <div class="vialbar"><div style="width:${(left / v.doses) * 100}%"></div></div>
+        <div class="small"><b>${left}</b> of ${v.doses} dose${v.doses === 1 ? '' : 's'} left</div>
+      </div>`;
+    }
     const used = vialUsedMl(v), left = Math.max(0, v.volume - used);
     const leftMg = left * v.conc;
     const shotsLeft = Math.floor((leftMg + 1e-9) / nextDose);
@@ -567,12 +636,14 @@ function renderSupplies(view) {
   view.innerHTML = `
     <div class="cols">
       <div>
-        <div class="spread" style="margin:4px 2px 8px"><b>Vials</b><button class="link" id="addVial">+ Add vial</button></div>
-        ${vialCards || '<div class="card muted small">Using vials (compounded or KwikPen-free)? Add one to get units to draw and a running count of what\'s left. Pens don\'t need this.</div>'}
+        ${sup ? `<div class="card ${sup.n <= 2 ? 'alert' : 'okline'}"><h3>Supply</h3><div class="stat"><div class="v">${sup.n} shot${sup.n === 1 ? '' : 's'} left</div>
+          <div class="s">${sup.n ? `${sup.dose ? `at ${fmtDose(sup.dose)}, e` : 'E'}nough through ${fmtDate(sup.lastT, { weekday: 'short' })}` : 'Nothing left in your open vials and pens'}${sup.n <= 2 ? '. Time to reorder.' : ''}</div></div></div>` : ''}
+        <div class="spread" style="margin:4px 2px 8px"><b>Vials and pens</b><button class="link" id="addVial">+ Add</button></div>
+        ${vialCards || '<div class="card muted small">Add a vial to get the units to draw on a syringe, or a pen (KwikPen, or a box of single-dose pens) to count doses left. Either way you\'ll see when you need to reorder.</div>'}
         <div class="card">
           <h3>Dose calculator</h3>
           <div class="row"><label><span>Dose (mg)</span><input type="number" id="cDose" step="0.05" min="0" value="${nextDose}"></label>
-          <label><span>Strength (mg/mL)</span><input type="number" id="cConc" step="0.1" min="0" value="${activeVials()[0]?.conc || 10}"></label></div>
+          <label><span>Strength (mg/mL)</span><input type="number" id="cConc" step="0.1" min="0" value="${activeVials().find((v) => !isPen(v))?.conc || 10}"></label></div>
           <div id="cOut"></div>
         </div>
       </div>
@@ -614,6 +685,10 @@ function renderSettings(view) {
       <label><span>Goal (${s.weightUnit})</span><input type="number" id="sGoal" step="0.1" value="${s.goalKg ? toDisp(s.goalKg).toFixed(1) : ''}" placeholder="optional"></label></div>
     </div>
     <div class="card">
+      <h3>Appearance</h3>
+      <div class="chips" id="themeChips">${[['system', 'Match phone'], ['dark', 'Dark'], ['light', 'Light']].map(([k, l]) => `<button class="chip ${(s.theme || 'system') === k ? 'on' : ''}" data-theme="${k}">${l}</button>`).join('')}</div>
+    </div>
+    <div class="card">
       <h3>Reminders</h3>
       <p class="note">A calendar event is the most reliable reminder on Android. App notifications work when Chrome allows background checks for installed apps, which it does at its own pace.</p>
       <div class="row" style="flex-wrap:wrap"><button class="secondary" id="gcal">Add to Google Calendar</button><button class="secondary" id="ics">Download .ics</button></div>
@@ -634,6 +709,7 @@ function renderSettings(view) {
       <p class="note">Everything stays on this device. Back up now and then, and before you change phones or clear Chrome's data. Last backup: <b>${s.lastBackup ? fmtDate(s.lastBackup, { year: 'numeric' }) : 'never'}</b>.</p>
       <div class="row" style="flex-wrap:wrap"><button class="secondary" id="exp">Back up (.json)</button><button class="secondary" id="imp">Restore</button></div>
       <button class="secondary wide" id="csv" style="margin-top:10px">Export spreadsheet (.csv)</button>
+      <button class="secondary wide" id="csvIn" style="margin-top:10px">Import from Shotsy or a spreadsheet (.csv)</button>
       <button class="danger wide" id="wipe" style="margin-top:18px">Erase all data</button>
     </div>
     <p class="note" style="padding:0 6px">Halflife estimates drug levels from averages; it is not medical advice and can't tell you whether a dose is right for you. Talk to your prescriber about dosing.</p>
@@ -642,6 +718,7 @@ function renderSettings(view) {
   const set = (fn) => { fn(); save(); render(); };
   $('#sMed').onchange = (e) => set(() => (s.med = e.target.value));
   $('#sInt').onchange = (e) => set(() => { const n = Math.round(+e.target.value); s.intervalDays = Number.isFinite(n) ? Math.max(1, Math.min(31, n)) : 7; });
+  $$('#themeChips .chip').forEach((b) => (b.onclick = () => set(() => { s.theme = b.dataset.theme; applyTheme(); })));
   $('#sUnit').onchange = (e) => set(() => (s.weightUnit = e.target.value));
   $('#sGoal').onchange = (e) => set(() => (s.goalKg = +e.target.value > 0 ? fromDisp(+e.target.value) : null));
   const ov = () => (s.overrides[s.med] = s.overrides[s.med] || {});
@@ -662,11 +739,66 @@ function renderSettings(view) {
   $('#exp').onclick = backupNow;
   $('#imp').onclick = () => $('#impFile').click();
   $('#csv').onclick = () => download(`halflife-${toDateInput(Date.now())}.csv`, csvText(), 'text/csv');
+  $('#csvIn').onclick = () => $('#csvFile').click();
   $('#wipe').onclick = () => {
     if (!confirm('Erase every shot, weigh-in, check-in and vial on this device? This cannot be undone unless you have a backup file.')) return;
     if (prompt('Type ERASE to confirm') !== 'ERASE') return;
     state = store.defaults(); save(); toast('All data erased'); setTab('home');
   };
+}
+
+// ---------- CSV import ----------
+async function csvFileChosen(e) {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  let rows;
+  try { rows = csvIn.parseCSV(await file.text()); } catch (err) { return alert('That file could not be read: ' + err.message); }
+  if (rows.length < 2) return alert('That file has no rows to import.');
+  const header = rows[0].map((h, i) => h.trim() || `Column ${i + 1}`);
+  const data = rows.slice(1);
+  const roles = csvIn.guessRoles(header);
+  let unit = csvIn.guessWeightUnit(header, roles, data);
+  let defMed = medKey();
+  const sample = (i) => data.map((r) => r[i]).find((v) => v && v.trim()) || '';
+  openSheet('Import CSV', `
+    <p class="note">${esc(file.name)}: ${data.length} rows. Check what each column holds; the guesses come from the column names.</p>
+    ${header.map((h, i) => `<div class="maprow"><div><b>${esc(h)}</b><div class="small muted">${esc(sample(i).slice(0, 40)) || '(empty)'}</div></div>
+      <select data-col="${i}">${csvIn.ROLES.map(([k, l]) => `<option value="${k}" ${roles[i] === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`).join('')}
+    <div class="row"><label><span>Weights are in</span><select id="ciUnit"><option value="lb">Pounds</option><option value="kg">Kilograms</option></select></label>
+    <label><span>Drug if not named</span><select id="ciMed">${Object.entries(MEDS).map(([k, m]) => `<option value="${k}">${m.name}</option>`).join('')}</select></label></div>
+    <div class="card okline" id="ciSum" style="background:var(--bg)"></div>
+    <button class="primary wide" id="ciGo">Import</button>`, (root) => {
+    $('#ciUnit', root).value = unit;
+    $('#ciMed', root).value = defMed;
+    let result;
+    const update = () => {
+      $$('[data-col]', root).forEach((sel) => (roles[+sel.dataset.col] = sel.value));
+      unit = $('#ciUnit', root).value; defMed = $('#ciMed', root).value;
+      const hasWhen = roles.includes('datetime') || roles.includes('date');
+      const built = csvIn.buildEntries(data, roles, { weightUnit: unit, defaultMed: defMed });
+      result = csvIn.dedupe(built, state);
+      const parts = [`<b>${result.shots.length}</b> shot${result.shots.length === 1 ? '' : 's'} and <b>${result.weights.length}</b> weigh-in${result.weights.length === 1 ? '' : 's'} to add`];
+      if (result.dupes) parts.push(`${result.dupes} already in your log`);
+      if (built.otherMed) parts.push(`${built.otherMed} shot${built.otherMed === 1 ? '' : 's'} of a drug Halflife doesn't model`);
+      if (built.skipped) parts.push(`${built.skipped} row${built.skipped === 1 ? '' : 's'} with nothing usable`);
+      const first = result.shots[0] || result.weights[0];
+      $('#ciSum', root).innerHTML = hasWhen
+        ? `${parts.join(' · ')}${first ? `<div class="small muted" style="margin-top:6px">First: ${fmtDT(first.t)}${first.doseMg ? `, ${fmtDose(first.doseMg)} ${esc(siteName(first.site))}` : `, ${fmtW(first.kg)}`}</div>` : ''}`
+        : 'Pick which column holds the date.';
+      $('#ciGo', root).disabled = !hasWhen || !(result.shots.length + result.weights.length);
+    };
+    $$('select', root).forEach((sel) => (sel.onchange = update));
+    update();
+    $('#ciGo', root).onclick = () => {
+      const before = JSON.stringify(state);
+      store.keepCopy('before-csv');
+      for (const x of result.shots) state.shots.push({ id: store.uid(), vialId: null, ...x });
+      for (const x of result.weights) state.weights.push({ id: store.uid(), ...x });
+      save(); closeSheet(); setTab('home');
+      toast(`Imported ${result.shots.length} shots, ${result.weights.length} weigh-ins`, { label: 'Undo', fn: () => { state = JSON.parse(before); save(); render(); toast('Import undone'); } });
+    };
+  });
 }
 
 async function restoreFile(e) {
@@ -713,7 +845,7 @@ function csvText() {
   const rows = [];
   for (const s of state.shots) {
     const v = state.vials.find((x) => x.id === s.vialId);
-    rows.push(['shot', csvTime(s.t), s.med, s.doseMg, siteName(s.site), v ? (s.doseMg / v.conc * 100).toFixed(1) : '', v?.name || '', '', ...SYMPTOMS.map(() => ''), s.notes]);
+    rows.push(['shot', csvTime(s.t), s.med, s.doseMg, siteName(s.site), v && !isPen(v) ? (s.doseMg / v.conc * 100).toFixed(1) : '', v?.name || '', '', ...SYMPTOMS.map(() => ''), s.notes]);
   }
   for (const w of state.weights) rows.push(['weight', csvTime(w.t), '', '', '', '', '', toDisp(w.kg).toFixed(1), ...SYMPTOMS.map(() => ''), '']);
   for (const c of state.checkins) rows.push(['checkin', c.date, '', '', '', '', '', '', ...SYMPTOMS.map(([k]) => c.scores?.[k] ?? 0), c.notes]);
@@ -790,12 +922,14 @@ function shotSheet(shot) {
   const last = lastShot();
   const med = shot?.med || medKey();
   const doses = MEDS[med].doses;
-  const dose = shot?.doseMg ?? defaultDose(med);
+  // A new shot from an open pen takes that pen's dose.
+  const supply0 = shot ? null : state.vials.find((v) => v.id === defaultSupply(med, defaultDose(med)));
+  const dose = shot?.doseMg ?? (isPen(supply0) ? supply0.doseMg : defaultDose(med));
   let site = shot?.site ?? suggestSite();
-  const vialOpts = (m, sel) => `<option value="">Pen, or not tracking a vial</option>` + state.vials
+  const vialOpts = (m, sel) => `<option value="">Not tracking supply</option>` + state.vials
     .filter((v) => v.id === shot?.vialId || (v.med === m && !v.done))
-    .map((v) => `<option value="${esc(v.id)}" ${v.id === sel ? 'selected' : ''}>${esc(v.name || 'Vial')} (${v.conc} mg/mL)</option>`).join('');
-  const vialId = shot ? shot.vialId || '' : activeVials().find((v) => v.med === med)?.id || '';
+    .map((v) => `<option value="${esc(v.id)}" ${v.id === sel ? 'selected' : ''}>${esc(v.name || (isPen(v) ? 'Pen' : 'Vial'))} (${isPen(v) ? `${fmtDose(v.doseMg)} pen, ${v.doses - penUsed(v, shot?.id)} left` : `${v.conc} mg/mL`})</option>`).join('');
+  const vialId = shot ? shot.vialId || '' : supply0?.id || '';
   openSheet(shot ? 'Edit shot' : 'Log shot', `
     <form id="f">
       <label><span>When</span><input type="datetime-local" name="t" value="${toLocalInput(shot?.t ?? now)}" required></label>
@@ -817,13 +951,16 @@ function shotSheet(shot) {
       b.classList.add('on'); f.dose.value = b.dataset.d; upd();
     }));
     f.dose.oninput = () => { $$('#doseChips .chip', root).forEach((x) => x.classList.toggle('on', +x.dataset.d === +f.dose.value)); upd(); };
-    f.vial.onchange = upd;
+    f.vial.onchange = () => {
+      const v = state.vials.find((x) => x.id === f.vial.value);
+      if (isPen(v)) { f.dose.value = v.doseMg; f.dose.oninput(); } else upd();
+    };
     f.med.onchange = () => {
       const m = f.med.value, d0 = defaultDose(m);
       $('#doseChips', root).innerHTML = MEDS[m].doses.map((d) => `<button type="button" class="chip ${d === d0 ? 'on' : ''}" data-d="${d}">${d}</button>`).join('');
       $$('#doseChips .chip', root).forEach((b) => (b.onclick = () => { $$('#doseChips .chip', root).forEach((x) => x.classList.remove('on')); b.classList.add('on'); f.dose.value = b.dataset.d; upd(); }));
       f.dose.value = d0;
-      f.vial.innerHTML = vialOpts(m, activeVials().find((v) => v.med === m)?.id || '');
+      f.vial.innerHTML = vialOpts(m, defaultSupply(m, d0));
       upd();
     };
     upd();
@@ -902,29 +1039,48 @@ function checkinSheet(c, day) {
 }
 
 function vialSheet(v) {
-  openSheet(v ? 'Edit vial' : 'Add vial', `
+  const kind = v ? (isPen(v) ? 'pen' : 'vial') : 'vial';
+  openSheet(v ? (isPen(v) ? 'Edit pen' : 'Edit vial') : 'Add vial or pen', `
     <form id="f">
-      <label><span>Name</span><input type="text" name="name" value="${esc(v?.name || '')}" placeholder="e.g. Pharmacy vial #3"></label>
+      ${v ? '' : `<div class="seg" style="margin-top:6px"><label><input type="radio" name="kind" value="vial" checked><span>Vial</span></label><label><input type="radio" name="kind" value="pen"><span>Pen</span></label></div>`}
+      <label><span>Name</span><input type="text" name="name" value="${esc(v?.name || '')}" placeholder="e.g. Pharmacy vial #3, or KwikPen 7.5"></label>
       <label><span>Medication</span><select name="med">${Object.entries(MEDS).map(([k, m]) => `<option value="${k}" ${k === (v?.med || medKey()) ? 'selected' : ''}>${m.name}</option>`).join('')}</select></label>
-      <div class="row"><label><span>Strength (mg/mL)</span><input type="number" name="conc" step="0.01" min="0.01" value="${v?.conc ?? ''}" required></label>
-      <label><span>Volume (mL)</span><input type="number" name="volume" step="0.01" min="0.01" value="${v?.volume ?? ''}" required></label></div>
+      <div class="row" data-for="vial"><label><span>Strength (mg/mL)</span><input type="number" name="conc" step="any" min="0.01" value="${v?.conc ?? ''}"></label>
+      <label><span>Volume (mL)</span><input type="number" name="volume" step="any" min="0.01" value="${v?.volume ?? ''}"></label></div>
+      <div class="row" data-for="pen"><label><span>Dose per injection (mg)</span><input type="number" name="penDose" step="any" min="0.01" value="${v?.doseMg ?? defaultDose(v?.med || medKey())}"></label>
+      <label><span>Doses in it</span><input type="number" name="penDoses" step="1" min="1" max="20" value="${v?.doses ?? 4}"></label></div>
+      <p class="note" data-for="pen">A KwikPen holds 4 doses. For a box of single-dose pens, enter one item with the number of pens in the box.</p>
       <div class="row"><label><span>Opened</span><input type="date" name="opened" value="${toDateInput(v?.opened ?? Date.now())}"></label>
       <label><span>Use by</span><input type="date" name="useBy" value="${v?.useBy ? toDateInput(v.useBy) : ''}"></label></div>
       <div class="check"><input type="checkbox" name="done" ${v?.done ? 'checked' : ''}><span>Finished or thrown away</span></div>
       <div class="row"><button type="submit" class="primary">Save</button>${v ? '<button type="button" class="danger" id="del">Delete</button>' : ''}</div>
     </form>`, (root) => {
     const f = $('#f', root);
+    const getKind = () => (v ? kind : f.querySelector('input[name=kind]:checked').value);
+    const show = () => {
+      const k = getKind();
+      $$('[data-for]', root).forEach((el) => (el.style.display = el.dataset.for === k ? '' : 'none'));
+      f.conc.required = f.volume.required = k === 'vial';
+      f.penDose.required = f.penDoses.required = k === 'pen';
+    };
+    $$('input[name=kind]', root).forEach((r) => (r.onchange = show));
+    show();
     f.onsubmit = (e) => {
       e.preventDefault();
-      const rec = { id: v?.id || store.uid(), name: f.name.value.trim(), med: f.med.value, conc: +f.conc.value, volume: +f.volume.value,
+      const k = getKind();
+      const common = { id: v?.id || store.uid(), name: f.name.value.trim(), med: f.med.value,
         opened: f.opened.value ? fromDateInput(f.opened.value) : null, useBy: f.useBy.value ? fromDateInput(f.useBy.value, 0) + DAY - 60e3 : null, done: f.done.checked };
-      if (v) Object.assign(v, rec); else state.vials.push(rec);
-      save(); closeSheet(); render(); toast('Vial saved');
+      const rec = k === 'pen'
+        ? { ...common, kind: 'pen', doseMg: +f.penDose.value, doses: Math.max(1, Math.round(+f.penDoses.value)) }
+        : { ...common, kind: 'vial', conc: +f.conc.value, volume: +f.volume.value };
+      if (v) { for (const key of ['conc', 'volume', 'doseMg', 'doses']) delete v[key]; Object.assign(v, rec); } else state.vials.push(rec);
+      save(); closeSheet(); render(); toast(k === 'pen' ? 'Pen saved' : 'Vial saved');
     };
     $('#del', root) && ($('#del', root).onclick = () => {
       const n = state.shots.filter((s) => s.vialId === v.id).length;
-      if (!confirm(n ? `Delete this vial? ${n} logged shot${n === 1 ? '' : 's'} will keep their dose but lose the vial link.` : 'Delete this vial?')) return;
-      removeWithUndo('Vial', () => {
+      const what = isPen(v) ? 'pen' : 'vial';
+      if (!confirm(n ? `Delete this ${what}? ${n} logged shot${n === 1 ? '' : 's'} will keep their dose but lose the link to it.` : `Delete this ${what}?`)) return;
+      removeWithUndo(isPen(v) ? 'Pen' : 'Vial', () => {
         state.shots.forEach((s) => { if (s.vialId === v.id) s.vialId = null; });
         state.vials = state.vials.filter((x) => x.id !== v.id);
       });
@@ -946,10 +1102,13 @@ function addMenu() {
 }
 
 // ---------- boot ----------
+applyTheme();
+matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => { applyTheme(); render(); });
 $$('#tabs button').forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
 $('#fab').onclick = addMenu;
 $('#sheetClose').onclick = closeSheet;
 $('#impFile').onchange = restoreFile;
+$('#csvFile').onchange = csvFileChosen;
 $('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') closeSheet(); });
 const hashTab = location.hash.slice(1);
 setTab(['home', 'history', 'trends', 'supplies', 'settings'].includes(hashTab) ? hashTab : 'home');

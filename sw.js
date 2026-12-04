@@ -1,8 +1,8 @@
 // Only touches caches named halflife-*: other apps on the same github.io origin share this cache storage.
 // Network first (so updates show up straight away), cache as the offline fallback.
-const CACHE = 'halflife-v2';
+const CACHE = 'halflife-v3';
 const META = 'halflife-meta';
-const ASSETS = ['./', 'index.html', 'styles.css', 'app.js', 'pk.js', 'chart.js', 'store.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
+const ASSETS = ['./', 'index.html', 'styles.css', 'app.js', 'pk.js', 'chart.js', 'store.js', 'importcsv.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
