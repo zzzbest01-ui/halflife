@@ -11,6 +11,7 @@ export const MEDS = {
     tmaxH: 24,        // label: peak 8 to 72 hours after the dose
     F: 0.8,           // label: 80% absolute bioavailability
     doses: [2.5, 5, 7.5, 10, 12.5, 15],
+    titration: [2.5, 5, 7.5, 10, 12.5, 15],   // label: up 2.5 mg after at least 4 weeks
   },
   semaglutide: {
     name: 'Semaglutide',
@@ -19,6 +20,7 @@ export const MEDS = {
     tmaxH: 48,        // label: peak 1 to 3 days after the dose
     F: 0.89,
     doses: [0.25, 0.5, 1, 1.7, 2, 2.4],
+    titration: [0.25, 0.5, 1, 1.7, 2.4],      // Wegovy label: each step for 4 weeks
   },
 };
 
@@ -83,4 +85,13 @@ export function steadyStateAt(dose, tauH, sinceH, p) {
     sum += dose * unitAmount(p, dt);
   }
   return sum;
+}
+
+// How far along the current level is, as a share of the plateau for `dose` every
+// `tauH` hours. The comparison point is the plateau at the same time since the
+// last shot, but never later than one interval: once a shot is late the level is
+// measured against the plateau's low point, so a missed dose shows as a drop.
+export function plateauPct(level, dose, tauH, sinceH, p) {
+  const ss = steadyStateAt(dose, tauH, Math.min(Math.max(sinceH, 0), tauH), p);
+  return ss > 0 ? Math.max(0, Math.min(100, Math.round((level / ss) * 100))) : 0;
 }

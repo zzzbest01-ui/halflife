@@ -1,4 +1,4 @@
-import { MEDS, model, levelAt, series, steadyStateAt, peakBetween } from './pk.js';
+import { MEDS, model, levelAt, series, peakBetween, plateauPct } from './pk.js';
 import { drawChart, niceMax } from './chart.js';
 import * as store from './store.js';
 import * as csvIn from './importcsv.js';
@@ -10,6 +10,7 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 let state = store.load();
 let tab = 'home';
 let trendDays = 90;
+let whatIf = null;   // dose (mg) to compare against the plan on the Trends chart
 
 const SITES = [
   { id: 'abd-ul', name: 'Abdomen, upper left', x: 82, y: 128 },
@@ -58,8 +59,9 @@ function alpha(hex, a) {
 
 function applyTheme() {
   const pref = state.settings.theme || 'system';
-  const t = pref === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : pref;
-  document.documentElement.dataset.theme = t;
+  let t = pref === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : pref;
+  if (document.body.classList.contains('reporting')) t = 'light';
+  if (document.documentElement.dataset.theme !== t) document.documentElement.dataset.theme = t;
   document.querySelector('meta[name=theme-color]').content = t === 'light' ? '#f3f5f8' : '#0f1115';
 }
 
@@ -79,9 +81,16 @@ function relTime(ms) {
 
 const needsBackup = () => state.shots.length + state.weights.length >= 5 && (!state.settings.lastBackup || Date.now() - state.settings.lastBackup > 30 * DAY);
 
+let saveWarned = false;
 function save() {
-  store.save(state);
+  const ok = store.save(state);
+  if (!ok && !saveWarned) {
+    saveWarned = true;
+    alert('Halflife could not save. The browser\'s storage for this site is full or blocked. Use Settings > Back up now so this entry isn\'t lost, then free some space.');
+  }
+  if (ok) saveWarned = false;
   updateReminderCache();
+  return ok;
 }
 
 function toast(msg, action) {
@@ -101,12 +110,13 @@ function toast(msg, action) {
 }
 
 // Deletes go through here: snapshot first, then offer Undo for a few seconds.
-function removeWithUndo(label, mutate) {
+function changeWithUndo(msg, mutate) {
   const before = JSON.stringify(state);
   mutate();
   save(); closeSheet(); render();
-  toast(`${label} deleted`, { label: 'Undo', fn: () => { state = JSON.parse(before); save(); render(); toast('Restored'); } });
+  toast(msg, { label: 'Undo', fn: () => { state = JSON.parse(before); save(); render(); toast('Restored'); } });
 }
+const removeWithUndo = (label, mutate) => changeWithUndo(`${label} deleted`, mutate);
 
 // ---------- model glue ----------
 const medKey = () => state.settings.med;
@@ -115,16 +125,17 @@ function medCfg(key = medKey()) {
 }
 const params = () => model(medCfg());
 const medShots = (key = medKey()) => state.shots.filter((s) => s.med === key).sort((a, b) => a.t - b.t);
-const lastShot = () => medShots().at(-1);
+// A shot dated in the future is a planned one: it counts once its time has passed.
+const lastShot = () => medShots().filter((s) => s.t <= Date.now()).at(-1);
 const tauMs = () => state.settings.intervalDays * DAY;
 
 // Dose for a shot at time t: the latest plan change dated after your last logged
 // shot (an older change has already been acted on, or skipped), else your last dose.
-function plannedDose(t, fallback, med = medKey()) {
+function activeStep(t, med = medKey()) {
   const lastT = medShots(med).at(-1)?.t ?? -Infinity;
-  const steps = state.plan.filter((p) => p.med === med && p.t <= t && p.t > lastT).sort((a, b) => a.t - b.t);
-  return steps.length ? steps.at(-1).doseMg : fallback;
+  return state.plan.filter((p) => p.med === med && p.t <= t && p.t > lastT).sort((a, b) => a.t - b.t).at(-1) || null;
 }
+const plannedDose = (t, fallback, med = medKey()) => activeStep(t, med)?.doseMg ?? fallback;
 function defaultDose(med) {
   const last = medShots(med).at(-1);
   return last ? plannedDose(Date.now(), last.doseMg, med) : MEDS[med].doses[0];
@@ -137,19 +148,30 @@ function addDays(t, n) {
   return d.getTime();
 }
 
-function nextDue() {
+// The next shot: one already logged ahead of time, else the last shot plus the
+// interval. A late shot gets the dose that applies today, not on the missed date.
+function nextShot() {
+  const now = Date.now();
+  const ahead = medShots().find((s) => s.t > now);
+  if (ahead) return { t: ahead.t, doseMg: ahead.doseMg, logged: true };
   const last = lastShot();
-  return last ? addDays(last.t, state.settings.intervalDays) : null;
+  if (!last) return null;
+  const t = addDays(last.t, state.settings.intervalDays);
+  return { t, doseMg: plannedDose(Math.max(t, now), last.doseMg) };
 }
+const nextDue = () => nextShot()?.t ?? null;
 
-// Planned shots from the next due date up to `until`, for the projection.
-function futureShots(until) {
-  const last = lastShot();
-  if (!last) return [];
+// Planned shots up to `until`, for the projection. They follow the last logged
+// shot, including one logged ahead of time. `dose` overrides the plan (what-if).
+function futureShots(until, dose) {
+  const anchor = medShots().at(-1);
+  if (!anchor) return [];
+  const now = Date.now();
   const out = [];
-  let t = Math.max(nextDue(), Date.now());
+  let t = addDays(anchor.t, state.settings.intervalDays);
+  if (anchor.t <= now) t = Math.max(t, now);
   while (t <= until) {
-    out.push({ t, doseMg: plannedDose(t, last.doseMg), med: medKey(), projected: true });
+    out.push({ t, doseMg: dose ?? plannedDose(t, anchor.doseMg), med: medKey(), projected: true });
     t = addDays(t, state.settings.intervalDays);
   }
   return out;
@@ -157,8 +179,9 @@ function futureShots(until) {
 
 function suggestSite() {
   const lastUse = Object.fromEntries(SITES.map((s) => [s.id, -Infinity]));
-  for (const s of state.shots) if (s.site in lastUse) lastUse[s.site] = Math.max(lastUse[s.site], s.t);
-  const lastSide = state.shots.slice().sort((a, b) => a.t - b.t).at(-1)?.site?.slice(-1);
+  const taken = state.shots.filter((s) => s.t <= Date.now());
+  for (const s of taken) if (s.site in lastUse) lastUse[s.site] = Math.max(lastUse[s.site], s.t);
+  const lastSide = taken.sort((a, b) => a.t - b.t).at(-1)?.site?.slice(-1);
   const sameSide = (s) => (s.id.slice(-1) === lastSide ? 1 : 0);
   // Least recently used first; on a tie, switch sides, then follow the list order.
   return SITES.map((s, i) => ({ ...s, i })).sort((a, b) =>
@@ -183,17 +206,22 @@ function dosesLeft(v, dose, exceptId) {
 function supplyStatus() {
   const items = state.vials.filter((v) => !v.done && v.med === medKey());
   if (!items.length) return null;
-  const last = lastShot();
-  const dose = last ? plannedDose(nextDue(), last.doseMg) : medCfg().doses[0];
-  const n = items.reduce((sum, v) => sum + dosesLeft(v, dose), 0);
-  const first = last ? Math.max(nextDue(), Date.now()) : Date.now();
-  return { n, dose: items.some((v) => !isPen(v)) ? dose : null, lastT: n ? addDays(first, (n - 1) * state.settings.intervalDays) : null };
+  const next = nextShot();
+  const dose = next?.doseMg ?? medCfg().doses[0];
+  // After a planned dose change, pens of the old strength no longer cover a shot.
+  const usable = activeStep(Date.now()) ? items.filter((v) => !isPen(v) || Math.abs(v.doseMg - dose) < 1e-9) : items;
+  const n = usable.reduce((sum, v) => sum + dosesLeft(v, dose), 0);
+  const first = next ? Math.max(next.t, Date.now()) : Date.now();
+  // Pens are open and not empty, but none is the strength the plan now calls for.
+  const mismatch = !n && usable.length < items.length && items.some((v) => dosesLeft(v, dose) > 0);
+  return { n, mismatch, nextDose: dose, dose: items.some((v) => !isPen(v)) ? dose : null, lastT: n ? addDays(first, (n - 1) * state.settings.intervalDays) : null };
 }
 
-// Which supply a new shot most likely comes from.
-function defaultSupply(med, dose) {
+// Which supply a new shot most likely comes from. `strict` (a planned dose change
+// applies) leaves out pens of another strength instead of falling back to one.
+function defaultSupply(med, dose, strict = false) {
   const open = state.vials.filter((v) => !v.done && v.med === med && dosesLeft(v, dose) > 0);
-  return (open.find((v) => isPen(v) && v.doseMg === dose) || open.find((v) => !isPen(v)) || open[0])?.id || '';
+  return (open.find((v) => isPen(v) && v.doseMg === dose) || open.find((v) => !isPen(v)) || (strict ? null : open[0]))?.id || '';
 }
 
 // ---------- navigation ----------
@@ -205,6 +233,7 @@ function setTab(t) {
 }
 
 function render() {
+  applyTheme();
   const cfg = medCfg();
   $('#medBadge').textContent = `${cfg.name} · every ${state.settings.intervalDays}d`;
   const view = $('#view');
@@ -229,8 +258,9 @@ function renderHome(view) {
     return;
   }
   const p = params();
-  const last = shots.at(-1);
-  const due = nextDue();
+  const last = lastShot() || shots[0];   // only shots logged ahead of time: nothing taken yet
+  const next = nextShot();
+  const due = next.t;
   const fut = futureShots(now + 21 * DAY);
   const lvl = levelAt(shots, now, p);
   const rising = levelAt(shots, now + HOUR, p) > lvl;
@@ -242,12 +272,10 @@ function renderHome(view) {
     const atDue = levelAt(shots, Math.max(due, now), p);
     sub = `<span class="down">▼ Falling</span>, about ${fmtMg(atDue)} mg by your next shot`;
   }
-  const sinceH = (now - last.t) / HOUR;
-  const ss = steadyStateAt(last.doseMg, tauMs() / HOUR, sinceH, p);
-  const pctSS = Math.min(100, Math.round((lvl / ss) * 100));
+  const pctSS = plateauPct(lvl, last.doseMg, tauMs() / HOUR, (now - last.t) / HOUR, p);
   const overdue = due < now;
   const dueSoon = !overdue && due - now < DAY;
-  const nextDose = plannedDose(due, last.doseMg);
+  const nextDose = next.doseMg;
   const weights = state.weights.slice().sort((a, b) => a.t - b.t);
   const lastW = weights.at(-1);
   const site = suggestSite();
@@ -276,7 +304,7 @@ function renderHome(view) {
           <div class="card stat">
             <h3>Plateau</h3>
             <div class="v">${pctSS}%</div>
-            <div class="s">of where ${fmtDose(last.doseMg)} every ${state.settings.intervalDays}d levels off</div>
+            <div class="s">of where ${fmtDose(last.doseMg)} every ${state.settings.intervalDays}d levels off${overdue && due < now - DAY ? ', and dropping while the shot is late' : ''}</div>
           </div>
           <div class="card stat">
             <h3>Weight</h3>
@@ -289,7 +317,7 @@ function renderHome(view) {
           </div>
         </div>
         ${!checkedIn ? `<div class="card spread" style="margin-top:12px"><div><b>How are you feeling today?</b><div class="small muted">A 10-second check-in builds your side-effect pattern.</div></div><button class="secondary" id="doCheck">Check in</button></div>` : ''}
-        ${supLow ? `<div class="card alert spread" style="margin-top:12px"><div><b>${supLow.n ? `${supLow.n} shot${supLow.n === 1 ? '' : 's'} of supply left` : 'Out of supply'}</b><div class="small muted">${supLow.n ? `Enough through ${fmtDate(supLow.lastT, { weekday: 'short' })}. Time to reorder.` : 'Your open vials and pens are used up in the log.'}</div></div><button class="secondary" id="goSup">Supplies</button></div>` : ''}
+        ${supLow ? `<div class="card alert spread" style="margin-top:12px"><div><b>${supLow.n ? `${supLow.n} shot${supLow.n === 1 ? '' : 's'} of supply left` : supLow.mismatch ? `No ${fmtDose(supLow.nextDose)} supply` : 'Out of supply'}</b><div class="small muted">${supLow.n ? `Enough through ${fmtDate(supLow.lastT, { weekday: 'short' })}. Time to reorder.` : supLow.mismatch ? 'Your plan steps up, and your open pens are another strength.' : 'Your open vials and pens are used up in the log.'}</div></div><button class="secondary" id="goSup">Supplies</button></div>` : ''}
         ${needsBackup() ? `<div class="card spread" style="margin-top:12px"><div><b>Back up your log</b><div class="small muted">${state.settings.lastBackup ? `Last backup ${fmtDate(state.settings.lastBackup)}` : 'No backup yet'}. Your entries live only on this phone.</div></div><button class="secondary" id="doBackup">Back up</button></div>` : ''}
         <button class="primary wide" id="logShot" style="margin-top:12px">Log shot</button>
       </div>
@@ -360,7 +388,7 @@ function renderHistory(view) {
       const s = it.o, v = state.vials.find((x) => x.id === s.vialId);
       const prev = shotsAsc.filter((x) => x.med === s.med && x.t < s.t).at(-1);
       ic = '<div class="ic shot">💉</div>';
-      t1 = `${fmtDose(s.doseMg)} ${MEDS[s.med]?.name.toLowerCase() || ''}`;
+      t1 = `${fmtDose(s.doseMg)} ${MEDS[s.med]?.name.toLowerCase() || ''}${s.t > Date.now() ? ' <span class="muted small">· planned</span>' : ''}`;
       t2 = [siteName(s.site), v ? (isPen(v) ? (v.name || 'pen') : `${(s.doseMg / v.conc * 100).toFixed(1)} units`) : '', prev ? `${((s.t - prev.t) / DAY).toFixed(1)} days after last` : '', s.notes].filter(Boolean).map(esc).join(' · ');
     } else if (it.kind === 'weight') {
       ic = '<div class="ic weight">⚖</div>'; t1 = fmtW(it.o.kg); t2 = 'Weight';
@@ -405,6 +433,22 @@ function renderTrends(view) {
   const weights = state.weights.slice().sort((a, b) => a.t - b.t);
   const wIn = weights.filter((w) => w.t >= x0);
 
+  // What-if: the same schedule with every coming shot at another dose.
+  const doseOpts = MEDS[medKey()].doses;
+  if (whatIf != null && !doseOpts.includes(whatIf)) whatIf = null;
+  let extra = {}, whatIfNote = '';
+  if (shots.length && whatIf != null && fut.length) {
+    const alt = shots.concat(futureShots(x1, whatIf));
+    const pts = series(alt, now, x1, 220, p);
+    extra = {
+      after: [{ pts, color: col('--weight'), dash: [2, 4], width: 2 }],
+      yMax: Math.max(...pts.map((d) => d[1])),
+      scrubExtra: (t) => (t > now ? [`At ${fmtDose(whatIf)}: ${fmtMg(levelAt(alt, t, p))} mg`] : []),
+    };
+    const onPlan = levelAt(shots.concat(fut), x1, p), onAlt = levelAt(alt, x1, p);
+    whatIfNote = `In 4 weeks, ${fmtDate(x1)}: about <b>${fmtMg(onPlan)} mg</b> on your plan, <b>${fmtMg(onAlt)} mg</b> at ${fmtDose(whatIf)} from your next shot.`;
+  }
+
   // weight stats
   let wStats = '';
   if (weights.length >= 2) {
@@ -435,7 +479,9 @@ function renderTrends(view) {
     <div class="card">
       <h3>Medication level</h3>
       ${shots.length ? `<canvas class="chart tall" id="lvlChart"></canvas>
-      <div class="legend"><span><i style="background:var(--accent)"></i>Estimate</span><span><i class="dash"></i>Next 4 weeks on plan</span><span>Drag across the chart to read values</span></div>` : '<p class="muted">Log shots to see this.</p>'}
+      <div class="legend"><span><i style="background:var(--accent)"></i>Estimate</span><span><i class="dash"></i>Next 4 weeks on plan</span>${whatIf != null ? `<span><i class="dots" style="background:var(--weight)"></i>If ${fmtDose(whatIf)} from next shot</span>` : ''}<span>Drag across the chart to read values</span></div>
+      <label class="inline"><span>What if your coming shots were</span><select id="whatIf"><option value="">no comparison</option>${doseOpts.map((d) => `<option value="${d}" ${d === whatIf ? 'selected' : ''}>${fmtDose(d)}</option>`).join('')}</select></label>
+      ${whatIfNote ? `<p class="note" style="margin:6px 0 0">${whatIfNote}</p>` : ''}` : '<p class="muted">Log shots to see this.</p>'}
     </div>
     <div class="card">
       <h3>Weight vs level</h3>
@@ -445,42 +491,49 @@ function renderTrends(view) {
     <div class="card" id="symCard"></div>`;
 
   $$('#range .chip').forEach((b) => (b.onclick = () => { trendDays = +b.dataset.d; render(); }));
-  if (shots.length) levelChart($('#lvlChart'), shots, fut, x0, x1, p);
-
-  if (weights.length) {
-    const wv = wIn.map((w) => [w.t, toDisp(w.kg)]);
-    const vals = (wIn.length ? wIn : weights).map((w) => toDisp(w.kg)).concat(state.settings.goalKg ? [toDisp(state.settings.goalKg)] : []);
-    const lo = Math.min(...vals), hi = Math.max(...vals);
-    const pad = Math.max(1, (hi - lo) * 0.15);
-    const lv = shots.length ? series(shots, x0, now, 200, p) : [];
-    const lvMax = niceMax(Math.max(0.1, ...lv.map((d) => d[1])) * 1.1);
-    const wMin = Math.floor(lo - pad), wMax = Math.ceil(hi + pad);
-    // Level drawn on the right axis behind the weight dots.
-    drawChart($('#wChart'), {
-      x0, x1: now + DAY, nowT: null,
-      yL: { min: wMin, max: wMax, fmt: (v) => `${Math.round(v)}`, color: col('--weight') },
-      yR: { min: 0, max: lvMax, fmt: (v) => `${+v.toFixed(1)}`, color: col('--accent') },
-      series: [
-        { pts: lv, axis: 'R', color: col('--accent'), alpha: 0.35, width: 1.5, noDot: true },
-        ...(state.settings.goalKg ? [{ pts: [[x0, toDisp(state.settings.goalKg)], [now + DAY, toDisp(state.settings.goalKg)]], color: col('--ok'), dash: [3, 4], width: 1, noDot: true }] : []),
-        { pts: wv, kind: 'dots', color: col('--weight'), r: 3.5, join: true },
-      ],
-      scrub: (t) => {
-        const near = wIn.reduce((b, w) => (Math.abs(w.t - t) < Math.abs((b?.t ?? Infinity) - t) ? w : b), null);
-        const lines = [fmtDate(t, { weekday: 'short' })];
-        if (near && Math.abs(near.t - t) < 2 * DAY) lines.push(`Weight ${fmtW(near.kg)} (${fmtDate(near.t)})`);
-        if (shots.length) lines.push(`Level ${fmtMg(levelAt(shots, t, p))} mg`);
-        return lines;
-      },
-    });
+  if (shots.length) {
+    levelChart($('#lvlChart'), shots, fut, x0, x1, p, extra);
+    $('#whatIf').onchange = (e) => { whatIf = e.target.value ? +e.target.value : null; render(); };
   }
+
+  if (weights.length) weightChart($('#wChart'), shots, p, x0);
   renderSymptoms($('#symCard'), shots, p);
+}
+
+// Weigh-ins as dots on the left axis, the level estimate faint on the right.
+function weightChart(cv, shots, p, x0, x1 = Date.now() + DAY) {
+  const weights = state.weights.slice().sort((a, b) => a.t - b.t);
+  const wIn = weights.filter((w) => w.t >= x0 && w.t <= x1);
+  const goalKg = state.settings.goalKg;
+  const wv = wIn.map((w) => [w.t, toDisp(w.kg)]);
+  const vals = (wIn.length ? wIn : weights).map((w) => toDisp(w.kg)).concat(goalKg ? [toDisp(goalKg)] : []);
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  const pad = Math.max(1, (hi - lo) * 0.15);
+  const lv = shots.length ? series(shots, x0, Math.min(x1, Date.now()), 200, p) : [];
+  const lvMax = niceMax(Math.max(0.1, ...lv.map((d) => d[1])) * 1.1);
+  drawChart(cv, {
+    x0, x1, nowT: null,
+    yL: { min: Math.floor(lo - pad), max: Math.ceil(hi + pad), fmt: (v) => `${Math.round(v)}`, color: col('--weight') },
+    yR: { min: 0, max: lvMax, fmt: (v) => `${+v.toFixed(1)}`, color: col('--accent') },
+    series: [
+      { pts: lv, axis: 'R', color: col('--accent'), alpha: 0.35, width: 1.5, noDot: true },
+      ...(goalKg ? [{ pts: [[x0, toDisp(goalKg)], [x1, toDisp(goalKg)]], color: col('--ok'), dash: [3, 4], width: 1, noDot: true }] : []),
+      { pts: wv, kind: 'dots', color: col('--weight'), r: 3.5, join: true },
+    ],
+    scrub: (t) => {
+      const near = wIn.reduce((b, w) => (Math.abs(w.t - t) < Math.abs((b?.t ?? Infinity) - t) ? w : b), null);
+      const lines = [fmtDate(t, { weekday: 'short' })];
+      if (near && Math.abs(near.t - t) < 2 * DAY) lines.push(`Weight ${fmtW(near.kg)} (${fmtDate(near.t)})`);
+      if (shots.length) lines.push(`Level ${fmtMg(levelAt(shots, t, p))} mg`);
+      return lines;
+    },
+  });
 }
 
 function renderSymptoms(el, shots, p) {
   const cks = state.checkins.slice().sort((a, b) => a.t - b.t);
   if (cks.length < 3 || !shots.length) {
-    el.innerHTML = `<h3>Side effects by day of the week cycle</h3><p class="muted">After a few daily check-ins this shows which day after a shot each side effect hits hardest, and whether it moves with your medication level. You have ${cks.length} check-in${cks.length === 1 ? '' : 's'} so far.</p><button class="secondary" id="ckNow">Check in now</button>`;
+    el.innerHTML = `<h3>Side effects through the shot cycle</h3><p class="muted">After a few daily check-ins this shows which day after a shot each side effect hits hardest, and whether it moves with your medication level. You have ${cks.length} check-in${cks.length === 1 ? '' : 's'} so far.</p><button class="secondary" id="ckNow">Check in now</button>`;
     $('#ckNow').onclick = () => checkinSheet();
     return;
   }
@@ -497,11 +550,13 @@ function renderSymptoms(el, shots, p) {
       if (prev) { const d = calDays(prev.t, c.t); if (d < cols) buckets[i][d].push(v); }
     });
   }
-  const color = (avg) => (avg == null ? 'transparent' : `rgba(240,107,139,${0.08 + (avg / 3) * 0.8})`);
+  const warn = col('--warn');
+  const color = (avg) => (avg == null ? 'transparent' : alpha(warn, 0.08 + (avg / 3) * 0.6));
+  const LINK_MIN = 14;   // fewer check-ins than this and a link is mostly chance
   let rows = '';
   SYMPTOMS.forEach(([k, name], i) => {
-    const r = cks.length >= 6 ? pearson(corr[i].x, corr[i].y) : null;
-    const link = r == null || isNaN(r) ? '–' : r > 0.3 ? '↑ with level' : r < -0.3 ? '↓ with level' : 'no link';
+    const r = cks.length >= LINK_MIN ? pearson(corr[i].x, corr[i].y) : null;
+    const link = r == null || isNaN(r) ? '–' : r > 0.4 ? 'tends to rise with level' : r < -0.4 ? 'tends to ease as level rises' : 'no clear link';
     rows += `<tr><td>${name}${r == null ? '' : `<div class="muted" style="font-size:11px">${link}</div>`}</td>${buckets[i].map((b) => {
       const avg = b.length ? b.reduce((a, x) => a + x, 0) / b.length : null;
       return `<td><div class="cell" style="background:${color(avg)}" title="${avg == null ? 'no data' : avg.toFixed(1)}">${avg ? avg.toFixed(1) : ''}</div></td>`;
@@ -509,7 +564,7 @@ function renderSymptoms(el, shots, p) {
   });
   el.innerHTML = `<h3>Side effects through the shot cycle</h3>
     <div style="overflow-x:auto"><table class="heat"><tr><th></th>${Array.from({ length: cols }, (_, d) => `<th>${d === 0 ? 'Shot' : '+' + d}</th>`).join('')}</tr>${rows}</table></div>
-    <p class="note">Average severity (0 none to 3 severe) by days since your shot, from ${cks.length} check-ins. The note under each name says whether it rises or falls with your estimated level${cks.length < 6 ? ' (needs 6+ check-ins)' : ''}.</p>`;
+    <p class="note">Average severity (0 none to 3 severe) by days since your shot, from ${cks.length} check-ins. ${cks.length < LINK_MIN ? `After ${LINK_MIN} check-ins a note under each name will say whether it tends to move with your estimated level.` : 'The note under each name says whether it has tended to move with your estimated level. It is a pattern in your own log, not proof of cause.'}</p>`;
 }
 
 // ---------- supplies ----------
@@ -529,7 +584,7 @@ function syringeSVG(units) {
     <rect x="${x1}" y="18" width="24" height="8" fill="${line}"/><line x1="4" y1="22" x2="${x0}" y2="22" stroke="${muted}" stroke-width="2"/></svg>`;
 }
 
-function drawInfo(dose, vial, exceptId) {
+function drawInfo(dose, vial, exceptId, calcOnly = false) {
   if (!vial || !(dose > 0)) return '';
   if (isPen(vial)) {
     const left = vial.doses - penUsed(vial, exceptId);
@@ -546,7 +601,7 @@ function drawInfo(dose, vial, exceptId) {
   const short = ml > left + 1e-9;
   return `<div class="draw ${short || units > 100 ? 'warn' : ''}">
     <div class="spread"><div><div class="v">${units.toFixed(1)} units</div><div class="small muted">${ml.toFixed(3)} mL on a U-100 insulin syringe</div></div>
-    <div class="small muted" style="text-align:right">${vial.conc} mg/mL<br>${Math.max(0, left - ml).toFixed(2)} mL left after</div></div>
+    ${calcOnly ? '' : `<div class="small muted" style="text-align:right">${vial.conc} mg/mL<br>${Math.max(0, left - ml).toFixed(2)} mL left after</div>`}</div>
     ${syringeSVG(units)}
     ${units > 100 ? '<div class="small" style="color:var(--warn)">More than one 100-unit syringe holds.</div>' : ''}
     ${short ? '<div class="small" style="color:var(--warn)">The vial log says there isn\'t this much left. Check the vial, or start a new one.</div>' : ''}
@@ -556,7 +611,7 @@ function drawInfo(dose, vial, exceptId) {
 function siteMap(el, { selected, onPick } = {}) {
   const now = Date.now();
   const lastUse = {};
-  for (const s of state.shots) if (!lastUse[s.site] || s.t > lastUse[s.site]) lastUse[s.site] = s.t;
+  for (const s of state.shots) if (s.t <= now && (!lastUse[s.site] || s.t > lastUse[s.site])) lastUse[s.site] = s.t;
   const sug = suggestSite();
   const siteCol = (id) => {
     const t = lastUse[id];
@@ -605,12 +660,10 @@ function siteMap(el, { selected, onPick } = {}) {
 
 function renderSupplies(view) {
   const vials = state.vials.slice().sort((a, b) => (a.done - b.done) || (b.opened || 0) - (a.opened || 0));
-  const last = lastShot();
-  const nextDoseTracked = last ? plannedDose(nextDue(), last.doseMg) : medCfg().doses[0];
-  const nextDose = nextDoseTracked;
+  const nextDose = nextShot()?.doseMg ?? medCfg().doses[0];
   const sup = supplyStatus();
   const vialCards = vials.map((v) => {
-    const nextDose = v.med === medKey() ? nextDoseTracked : defaultDose(v.med);
+    const vDose = v.med === medKey() ? nextDose : defaultDose(v.med);
     const expiredP = v.useBy && v.useBy < Date.now();
     if (isPen(v)) {
       const left = Math.max(0, v.doses - penUsed(v));
@@ -623,21 +676,21 @@ function renderSupplies(view) {
     }
     const used = vialUsedMl(v), left = Math.max(0, v.volume - used);
     const leftMg = left * v.conc;
-    const shotsLeft = Math.floor((leftMg + 1e-9) / nextDose);
+    const shotsLeft = Math.floor((leftMg + 1e-9) / vDose);
     const expired = v.useBy && v.useBy < Date.now();
     return `<div class="card ${v.done ? '' : 'okline'}" data-vial="${v.id}" style="cursor:pointer;${v.done ? 'opacity:.55' : ''}">
       <div class="spread"><b>${esc(v.name || 'Vial')}</b><span class="small muted">${v.done ? 'Finished' : expired ? '<span style="color:var(--warn)">Past use-by</span>' : v.useBy ? 'Use by ' + fmtDate(v.useBy) : ''}</span></div>
       <div class="small muted">${v.conc} mg/mL · ${v.volume} mL · ${MEDS[v.med]?.name || ''}${v.opened ? ' · opened ' + fmtDate(v.opened) : ''}</div>
       <div class="vialbar"><div style="width:${Math.min(100, (left / v.volume) * 100)}%"></div></div>
-      <div class="small">${left.toFixed(2)} mL left (${leftMg.toFixed(1)} mg) · ${v.done ? '' : `about <b>${shotsLeft}</b> shot${shotsLeft === 1 ? '' : 's'} of ${fmtDose(nextDose)} at ${(nextDose / v.conc * 100).toFixed(1)} units`}</div>
+      <div class="small">${left.toFixed(2)} mL left (${leftMg.toFixed(1)} mg) · ${v.done ? '' : `about <b>${shotsLeft}</b> shot${shotsLeft === 1 ? '' : 's'} of ${fmtDose(vDose)} at ${(vDose / v.conc * 100).toFixed(1)} units`}</div>
     </div>`;
   }).join('');
 
   view.innerHTML = `
     <div class="cols">
       <div>
-        ${sup ? `<div class="card ${sup.n <= 2 ? 'alert' : 'okline'}"><h3>Supply</h3><div class="stat"><div class="v">${sup.n} shot${sup.n === 1 ? '' : 's'} left</div>
-          <div class="s">${sup.n ? `${sup.dose ? `at ${fmtDose(sup.dose)}, e` : 'E'}nough through ${fmtDate(sup.lastT, { weekday: 'short' })}` : 'Nothing left in your open vials and pens'}${sup.n <= 2 ? '. Time to reorder.' : ''}</div></div></div>` : ''}
+        ${sup ? `<div class="card ${sup.n <= 2 ? 'alert' : 'okline'}"><h3>Supply</h3><div class="stat"><div class="v">${sup.mismatch ? `No ${fmtDose(sup.nextDose)} supply` : `${sup.n} shot${sup.n === 1 ? '' : 's'} left`}</div>
+          <div class="s">${sup.n ? `${sup.dose ? `at ${fmtDose(sup.dose)}, e` : 'E'}nough through ${fmtDate(sup.lastT, { weekday: 'short' })}` : sup.mismatch ? `Your plan steps up to ${fmtDose(sup.nextDose)}, and your open pens are another strength` : 'Nothing left in your open vials and pens'}${sup.n <= 2 ? '. Time to reorder.' : ''}</div></div></div>` : ''}
         <div class="spread" style="margin:4px 2px 8px"><b>Vials and pens</b><button class="link" id="addVial">+ Add</button></div>
         ${vialCards || '<div class="card muted small">Add a vial to get the units to draw on a syringe, or a pen (KwikPen, or a box of single-dose pens) to count doses left. Either way you\'ll see when you need to reorder.</div>'}
         <div class="card">
@@ -653,7 +706,7 @@ function renderSupplies(view) {
   $$('[data-vial]', view).forEach((c) => (c.onclick = () => vialSheet(state.vials.find((v) => v.id === c.dataset.vial))));
   const calc = () => {
     const d = +$('#cDose').value, c = +$('#cConc').value;
-    $('#cOut').innerHTML = d > 0 && c > 0 ? drawInfo(d, { conc: c, volume: Infinity, id: '_' }).replace(/<div class="small muted" style="text-align:right">[\s\S]*?<\/div>/, '') : '';
+    $('#cOut').innerHTML = d > 0 && c > 0 ? drawInfo(d, { conc: c, volume: Infinity, id: '_' }, null, true) : '';
   };
   $('#cDose').oninput = calc; $('#cConc').oninput = calc; calc();
   siteMap($('#siteBox'));
@@ -663,6 +716,8 @@ function renderSupplies(view) {
 function renderSettings(view) {
   const s = state.settings, cfg = medCfg(), base = MEDS[s.med];
   const plan = state.plan.filter((p) => p.med === s.med).sort((a, b) => a.t - b.t);
+  const lastLogged = medShots().at(-1);
+  const stepUps = lastLogged ? base.titration.filter((d) => d > lastLogged.doseMg) : [];
   const notifState = !('Notification' in window) ? 'not supported in this browser' : Notification.permission;
   view.innerHTML = `
     <div class="cols"><div>
@@ -674,10 +729,13 @@ function renderSettings(view) {
     <div class="card">
       <h3>Dose plan</h3>
       <p class="note">Future doses in the projection use your last dose unless you add a change here, such as a step up after four weeks.</p>
-      ${plan.map((p) => `<div class="planrow"><span>From ${fmtDate(p.t, { year: 'numeric' })}: <b>${fmtDose(p.doseMg)}</b></span><button class="icon-btn" data-delplan="${p.id}" aria-label="Remove">&times;</button></div>`).join('')}
+      ${plan.map((p) => { const past = lastLogged && p.t <= lastLogged.t; return `<div class="planrow ${past ? 'past' : ''}"><span>From ${fmtDate(p.t, { year: 'numeric' })}: <b>${fmtDose(p.doseMg)}</b>${past ? ' <span class="small">· passed, no longer used</span>' : ''}</span><button class="icon-btn" data-delplan="${p.id}" aria-label="Remove">&times;</button></div>`; }).join('')}
       <div class="row" style="margin-top:8px"><label style="margin:0"><span>From date</span><input type="date" id="pDate" value="${toDateInput(Date.now() + 28 * DAY)}"></label>
       <label style="margin:0"><span>Dose (mg)</span><input type="number" id="pDose" step="0.05" min="0" value="${base.doses.find((d) => d > (lastShot()?.doseMg ?? 0)) ?? lastShot()?.doseMg ?? base.doses[0]}"></label></div>
       <button class="secondary wide" id="addPlan" style="margin-top:10px">Add dose change</button>
+      ${stepUps.length ? `<div class="row" style="margin-top:16px;align-items:end"><label style="margin:0"><span>Or step up every 4 weeks to</span><select id="tTo">${stepUps.map((d) => `<option value="${d}" ${d === stepUps.at(-1) ? 'selected' : ''}>${fmtDose(d)}</option>`).join('')}</select></label>
+      <button class="secondary" id="tFill">Fill in step-ups</button></div>
+      <p class="note">Fills the plan with the label's usual schedule: at least 4 weeks on each dose before the next. Your prescriber decides your doses; this only draws the projection.</p>` : ''}
     </div>
     <div class="card">
       <h3>Body weight</h3>
@@ -710,6 +768,7 @@ function renderSettings(view) {
       <div class="row" style="flex-wrap:wrap"><button class="secondary" id="exp">Back up (.json)</button><button class="secondary" id="imp">Restore</button></div>
       <button class="secondary wide" id="csv" style="margin-top:10px">Export spreadsheet (.csv)</button>
       <button class="secondary wide" id="csvIn" style="margin-top:10px">Import from Shotsy or a spreadsheet (.csv)</button>
+      <button class="secondary wide" id="summaryBtn" style="margin-top:10px">Summary for your prescriber</button>
       <button class="danger wide" id="wipe" style="margin-top:18px">Erase all data</button>
     </div>
     <p class="note" style="padding:0 6px">Halflife estimates drug levels from averages; it is not medical advice and can't tell you whether a dose is right for you. Talk to your prescriber about dosing.</p>
@@ -732,6 +791,8 @@ function renderSettings(view) {
     if (!d || !(dose > 0)) return toast('Pick a date and dose');
     set(() => state.plan.push({ id: store.uid(), med: s.med, t: fromDateInput(d, 0), doseMg: dose }));
   };
+  $('#tFill') && ($('#tFill').onclick = () => fillStepUps(+$('#tTo').value));
+  $('#summaryBtn').onclick = openReport;
   $$('[data-delplan]').forEach((b) => (b.onclick = () => set(() => (state.plan = state.plan.filter((p) => p.id !== b.dataset.delplan)))));
   $('#gcal').onclick = () => { const u = gcalUrl(); u ? window.open(u, '_blank') : toast('Log a shot first'); };
   $('#ics').onclick = () => { const t = icsText(); t ? download('halflife-reminder.ics', t, 'text/calendar') : toast('Log a shot first'); };
@@ -741,10 +802,32 @@ function renderSettings(view) {
   $('#csv').onclick = () => download(`halflife-${toDateInput(Date.now())}.csv`, csvText(), 'text/csv');
   $('#csvIn').onclick = () => $('#csvFile').click();
   $('#wipe').onclick = () => {
-    if (!confirm('Erase every shot, weigh-in, check-in and vial on this device? This cannot be undone unless you have a backup file.')) return;
+    if (!confirm('Erase every shot, weigh-in, check-in and vial on this device, along with the safety copies kept before imports and restores? This cannot be undone unless you have a backup file.')) return;
     if (prompt('Type ERASE to confirm') !== 'ERASE') return;
-    state = store.defaults(); save(); toast('All data erased'); setTab('home');
+    store.eraseAll(); state = store.defaults(); save(); toast('All data erased'); setTab('home');
   };
+}
+
+// Step-ups every 4 weeks (or the first shot day after that) from the dose you are
+// on now up to `target`. Replaces plan steps that are still ahead of you.
+function fillStepUps(target) {
+  const med = medKey(), all = medShots(), last = all.at(-1);
+  if (!last) return;
+  const ladder = MEDS[med].titration.filter((d) => d > last.doseMg && d <= target);
+  if (!ladder.length) return;
+  let i = all.length - 1;
+  while (i > 0 && all[i - 1].doseMg === last.doseMg) i--;   // first shot of the current run at this dose
+  const n = state.settings.intervalDays;
+  const shotsPerStep = Math.ceil(28 / n);
+  let k = 1;
+  while (addDays(last.t, k * n) < addDays(all[i].t, 28) - HOUR) k++;
+  changeWithUndo(`Added ${ladder.length} step-up${ladder.length === 1 ? '' : 's'}`, () => {
+    state.plan = state.plan.filter((p) => p.med !== med || p.t <= last.t);
+    for (const doseMg of ladder) {
+      state.plan.push({ id: store.uid(), med, t: startOfDay(addDays(last.t, k * n)), doseMg });
+      k += shotsPerStep;
+    }
+  });
 }
 
 // ---------- CSV import ----------
@@ -760,6 +843,7 @@ async function csvFileChosen(e) {
   const roles = csvIn.guessRoles(header);
   let unit = csvIn.guessWeightUnit(header, roles, data);
   let defMed = medKey();
+  let order = csvIn.dateOrder(data, roles);
   const sample = (i) => data.map((r) => r[i]).find((v) => v && v.trim()) || '';
   openSheet('Import CSV', `
     <p class="note">${esc(file.name)}: ${data.length} rows. Check what each column holds; the guesses come from the column names.</p>
@@ -767,19 +851,26 @@ async function csvFileChosen(e) {
       <select data-col="${i}">${csvIn.ROLES.map(([k, l]) => `<option value="${k}" ${roles[i] === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`).join('')}
     <div class="row"><label><span>Weights are in</span><select id="ciUnit"><option value="lb">Pounds</option><option value="kg">Kilograms</option></select></label>
     <label><span>Drug if not named</span><select id="ciMed">${Object.entries(MEDS).map(([k, m]) => `<option value="${k}">${m.name}</option>`).join('')}</select></label></div>
+    <label id="ciOrderRow"><span>Dates like 05/02/2026 are</span><select id="ciOrder"><option value="mdy">Month / day / year</option><option value="dmy">Day / month / year</option></select></label>
     <div class="card okline" id="ciSum" style="background:var(--bg)"></div>
     <button class="primary wide" id="ciGo">Import</button>`, (root) => {
     $('#ciUnit', root).value = unit;
     $('#ciMed', root).value = defMed;
-    let result;
+    let result, orderPicked = false;
+    $('#ciOrder', root).addEventListener('change', () => (orderPicked = true));
     const update = () => {
       $$('[data-col]', root).forEach((sel) => (roles[+sel.dataset.col] = sel.value));
       unit = $('#ciUnit', root).value; defMed = $('#ciMed', root).value;
+      // Re-guess the date order when the date column changes, unless it was set by hand.
+      order = csvIn.dateOrder(data, roles);
+      if (order.sure || !orderPicked) $('#ciOrder', root).value = order.dayFirst ? 'dmy' : 'mdy';
+      $('#ciOrderRow', root).style.display = order.numeric && !order.sure ? '' : 'none';
+      const dayFirst = $('#ciOrder', root).value === 'dmy';
       const hasWhen = roles.includes('datetime') || roles.includes('date');
-      const built = csvIn.buildEntries(data, roles, { weightUnit: unit, defaultMed: defMed });
+      const built = csvIn.buildEntries(data, roles, { weightUnit: unit, defaultMed: defMed, dayFirst });
       result = csvIn.dedupe(built, state);
       const parts = [`<b>${result.shots.length}</b> shot${result.shots.length === 1 ? '' : 's'} and <b>${result.weights.length}</b> weigh-in${result.weights.length === 1 ? '' : 's'} to add`];
-      if (result.dupes) parts.push(`${result.dupes} already in your log`);
+      if (result.dupes) parts.push(`${result.dupes} already in your log or repeated in the file`);
       if (built.otherMed) parts.push(`${built.otherMed} shot${built.otherMed === 1 ? '' : 's'} of a drug Halflife doesn't model`);
       if (built.skipped) parts.push(`${built.skipped} row${built.skipped === 1 ? '' : 's'} with nothing usable`);
       const first = result.shots[0] || result.weights[0];
@@ -870,7 +961,8 @@ function gcalUrl() {
 function icsText() {
   const due = nextDue();
   if (!due) return null;
-  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Halflife//EN', 'BEGIN:VEVENT', `UID:${store.uid()}@halflife`, `DTSTAMP:${icsStamp(Date.now())}`,
+  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Halflife//EN', 'BEGIN:VEVENT', // The same UID each time, so importing the file again moves the event instead of adding a second one.
+    'UID:shot-day@halflife', `SEQUENCE:${Math.floor(Date.now() / 1000)}`, `DTSTAMP:${icsStamp(Date.now())}`,
     `DTSTART:${icsLocal(due)}`, 'DURATION:PT15M', rrule(), 'SUMMARY:Shot day', 'DESCRIPTION:Log it in Halflife afterwards.',
     'BEGIN:VALARM', 'TRIGGER:PT0M', 'ACTION:DISPLAY', 'DESCRIPTION:Shot day', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
 }
@@ -881,9 +973,10 @@ async function updateReminderCache() {
     const c = await caches.open('halflife-meta');
     const url = new URL('__due', location.href).href;
     const old = await c.match(url).then((r) => r && r.json()).catch(() => null);
-    const due = nextDue();
-    const last = lastShot();
-    const body = { due, notified: old && old.due === due ? old.notified : null, label: last ? `${fmtDose(plannedDose(due, last.doseMg))} is due` : '' };
+    const next = nextShot();
+    const due = next?.t ?? null;
+    const dose = next ? fmtDose(next.doseMg) : '';
+    const body = { due, notified: old && old.due === due ? old.notified : null, dose, at: due ? fmtTime(due) : '', label: next ? `${dose} is due` : '' };
     await c.put(url, new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } }));
   } catch (e) { console.warn('reminder cache', e); }
 }
@@ -907,6 +1000,120 @@ async function enableNotifications() {
   render();
 }
 
+// ---------- summary for the prescriber ----------
+// A plain page of the log that prints (or saves as a PDF) cleanly. It takes over
+// the screen like a separate page; Back, or the phone's back button, returns.
+let reportDays = 84;
+const reporting = () => document.body.classList.contains('reporting');
+
+function openReport() {
+  if (!reporting()) history.pushState({ report: 1 }, '');
+  document.body.classList.add('reporting');
+  applyTheme();
+  renderReport();
+  window.scrollTo(0, 0);
+}
+function closeReport() {
+  document.body.classList.remove('reporting');
+  $('#report').innerHTML = '';
+  render();
+}
+window.addEventListener('popstate', () => { if (reporting()) closeReport(); });
+
+function renderReport() {
+  const el = $('#report');
+  const now = Date.now();
+  const cfg = medCfg(), p = params(), n = state.settings.intervalDays;
+  const fmtDay = (t) => fmtDate(t, { year: 'numeric' });
+  const taken = medShots().filter((s) => s.t <= now);
+  const allTimes = [...state.shots, ...state.weights, ...state.checkins].map((x) => x.t).filter((t) => t <= now);
+  const x0 = startOfDay(reportDays ? now - reportDays * DAY : Math.min(now, ...allTimes));
+  const shots = taken.filter((s) => s.t >= x0);
+  const weightsAll = state.weights.filter((w) => w.t <= now).sort((a, b) => a.t - b.t);
+  const weights = weightsAll.filter((w) => w.t >= x0);
+  const cks = state.checkins.filter((c) => c.t >= x0 && c.t <= now).sort((a, b) => a.t - b.t);
+
+  // Runs of the same dose, over the whole log so "since" is right for the current one.
+  const runs = [];
+  for (const s of taken) {
+    const r = runs.at(-1);
+    if (r && r.doseMg === s.doseMg) { r.count++; r.to = s.t; } else runs.push({ doseMg: s.doseMg, from: s.t, to: s.t, count: 1 });
+  }
+  const runsIn = runs.filter((r) => r.to >= x0);
+  const gaps = shots.map((s) => { const prev = taken.filter((x) => x.t < s.t).at(-1); return prev ? (s.t - prev.t) / DAY : null; });
+  const realGaps = gaps.filter((g) => g != null);
+  const late = realGaps.filter((g) => g > n + 1.5).length;
+  const last = taken.at(-1);
+  const lvl = taken.length ? levelAt(taken, now, p) : 0;
+
+  let dosing = '<p class="muted">No shots logged in this period.</p>';
+  if (shots.length) {
+    dosing = `<div class="rfacts">
+        <div><b>${fmtDose(last.doseMg)}</b><span>current dose, every ${n} day${n === 1 ? '' : 's'}, since ${fmtDay(runs.at(-1).from)}</span></div>
+        <div><b>${shots.length}</b><span>shot${shots.length === 1 ? '' : 's'} logged${realGaps.length ? `, ${(realGaps.reduce((a, b) => a + b, 0) / realGaps.length).toFixed(1)} days apart on average` : ''}</span></div>
+        <div><b>${late}</b><span>taken more than a day late${realGaps.length ? ` (longest gap ${Math.max(...realGaps).toFixed(1)} days)` : ''}</span></div>
+        <div><b>${fmtMg(lvl)} mg</b><span>estimated in the body today, ${plateauPct(lvl, last.doseMg, tauMs() / HOUR, (now - last.t) / HOUR, p)}% of this dose's plateau</span></div>
+      </div>
+      <p><b>Dose steps:</b> ${runsIn.map((r) => `${fmtDose(r.doseMg)} from ${fmtDay(r.from)} (${r.count} shot${r.count === 1 ? '' : 's'})`).join('; ')}.</p>
+      <canvas class="chart" id="rLvl"></canvas>
+      <div class="rtable"><table><tr><th>Date</th><th>Dose</th><th>Site</th><th>Days since last</th><th>Notes</th></tr>
+        ${shots.map((s, i) => `<tr><td>${fmtDay(s.t)}, ${fmtTime(s.t)}</td><td>${fmtDose(s.doseMg)}</td><td>${s.site ? esc(siteName(s.site)) : ''}</td><td>${gaps[i] == null ? '' : gaps[i].toFixed(1)}</td><td>${esc(s.notes)}</td></tr>`).reverse().join('')}
+      </table></div>`;
+  }
+
+  let weight = '<p class="muted">No weigh-ins in this period.</p>';
+  if (weights.length) {
+    const a = weights[0], b = weights.at(-1), first = weightsAll[0];
+    const d = b.kg - a.kg;
+    const sign = (kg) => `${toDisp(kg) > 0 ? '+' : ''}${toDisp(kg).toFixed(1)} ${wUnit()}`;
+    // The last weigh-in of each week keeps the table short when someone weighs daily.
+    const byWeek = new Map();
+    for (const w of weights) byWeek.set(Math.floor((startOfDay(w.t) - x0) / (7 * DAY)), w);
+    const rows = [...byWeek.values()];
+    weight = `<div class="rfacts">
+        <div><b>${fmtW(b.kg)}</b><span>latest, ${fmtDay(b.t)}</span></div>
+        <div><b>${weights.length > 1 ? sign(d) : '–'}</b><span>${weights.length > 1 ? `since ${fmtDay(a.t)} (${(d / a.kg * 100).toFixed(1)}%)` : 'only one weigh-in in this period'}</span></div>
+        ${first.t < a.t ? `<div><b>${sign(b.kg - first.kg)}</b><span>since the first weigh-in, ${fmtW(first.kg)} on ${fmtDay(first.t)} (${((b.kg - first.kg) / first.kg * 100).toFixed(1)}%)</span></div>` : ''}
+        ${state.settings.goalKg ? `<div><b>${fmtW(state.settings.goalKg)}</b><span>goal</span></div>` : ''}
+      </div>
+      ${weights.length > 1 ? '<canvas class="chart" id="rW"></canvas>' : ''}
+      <div class="rtable"><table><tr><th>Week ending</th><th>Weight</th><th>Change</th></tr>
+        ${rows.map((w, i) => `<tr><td>${fmtDay(w.t)}</td><td>${fmtW(w.kg)}</td><td>${i ? sign(w.kg - rows[i - 1].kg) : ''}</td></tr>`).reverse().join('')}
+      </table></div>`;
+  }
+
+  let effects = '<p class="muted">No daily check-ins in this period.</p>';
+  if (cks.length) {
+    const notes = cks.filter((c) => c.notes).slice(-20).reverse();
+    effects = `<p>${cks.length} daily check-in${cks.length === 1 ? '' : 's'}. Days each side effect was reported, by the worst level that day:</p>
+      <div class="rtable"><table><tr><th>Side effect</th><th>Days reported</th><th>Mild</th><th>Moderate</th><th>Severe</th></tr>
+        ${SYMPTOMS.map(([k, name]) => { const c = [1, 2, 3].map((v) => cks.filter((x) => x.scores?.[k] === v).length); const tot = c[0] + c[1] + c[2];
+          return `<tr><td>${name}</td><td>${tot} of ${cks.length}</td><td>${c[0] || ''}</td><td>${c[1] || ''}</td><td>${c[2] || ''}</td></tr>`; }).join('')}
+      </table></div>
+      ${notes.length ? `<p><b>Notes from check-ins</b></p><ul class="rnotes">${notes.map((c) => `<li><b>${fmtDay(c.t)}:</b> ${esc(c.notes)}</li>`).join('')}</ul>` : ''}`;
+  }
+
+  el.innerHTML = `
+    <div class="report-bar noprint">
+      <button class="secondary" id="rClose">&larr; Back</button>
+      <div class="chips" id="rRange">${[[28, '4 weeks'], [84, '12 weeks'], [182, '6 months'], [0, 'All']].map(([d, l]) => `<button class="chip ${reportDays === d ? 'on' : ''}" data-d="${d}">${l}</button>`).join('')}</div>
+      <button class="primary" id="rPrint">Print or save as PDF</button>
+    </div>
+    <article class="report">
+      <h1>${esc(cfg.name)} log summary</h1>
+      <p class="rmeta">${fmtDay(x0)} to ${fmtDay(now)}</p>
+      <h2>Dosing</h2>${dosing}
+      <h2>Weight</h2>${weight}
+      <h2>Side effects</h2>${effects}
+      <p class="rfoot">Recorded by the patient in the Halflife app. Drug levels are estimates from a population-average model (half-life ${cfg.halfLifeH} h, peak ${cfg.tmaxH} h after a dose${state.settings.useF ? `, ${Math.round(cfg.F * 100)}% absorbed` : ''}), not measured values.</p>
+    </article>`;
+  $('#rClose').onclick = () => history.back();
+  $('#rPrint').onclick = () => window.print();
+  $$('#rRange .chip').forEach((b) => (b.onclick = () => { reportDays = +b.dataset.d; renderReport(); }));
+  if ($('#rLvl')) levelChart($('#rLvl'), medShots(), [], x0, now, p);
+  if ($('#rW')) weightChart($('#rW'), taken, p, x0, now);
+}
+
 // ---------- sheets ----------
 function openSheet(title, html, mount) {
   $('#sheetTitle').textContent = title;
@@ -923,8 +1130,9 @@ function shotSheet(shot) {
   const med = shot?.med || medKey();
   const doses = MEDS[med].doses;
   // A new shot from an open pen takes that pen's dose.
-  const supply0 = shot ? null : state.vials.find((v) => v.id === defaultSupply(med, defaultDose(med)));
-  const dose = shot?.doseMg ?? (isPen(supply0) ? supply0.doseMg : defaultDose(med));
+  const want = defaultDose(med);
+  const supply0 = shot ? null : state.vials.find((v) => v.id === defaultSupply(med, want, !!activeStep(now, med)));
+  const dose = shot?.doseMg ?? (isPen(supply0) ? supply0.doseMg : want);
   let site = shot?.site ?? suggestSite();
   const vialOpts = (m, sel) => `<option value="">Not tracking supply</option>` + state.vials
     .filter((v) => v.id === shot?.vialId || (v.med === m && !v.done))
@@ -960,7 +1168,7 @@ function shotSheet(shot) {
       $('#doseChips', root).innerHTML = MEDS[m].doses.map((d) => `<button type="button" class="chip ${d === d0 ? 'on' : ''}" data-d="${d}">${d}</button>`).join('');
       $$('#doseChips .chip', root).forEach((b) => (b.onclick = () => { $$('#doseChips .chip', root).forEach((x) => x.classList.remove('on')); b.classList.add('on'); f.dose.value = b.dataset.d; upd(); }));
       f.dose.value = d0;
-      f.vial.innerHTML = vialOpts(m, defaultSupply(m, d0));
+      f.vial.innerHTML = vialOpts(m, defaultSupply(m, d0, !!activeStep(Date.now(), m)));
       upd();
     };
     upd();
@@ -999,7 +1207,12 @@ function weightSheet(w) {
     f.v.select();
     f.onsubmit = (e) => {
       e.preventDefault();
-      const rec = { id: w?.id || store.uid(), t: new Date(f.t.value).getTime(), kg: fromDisp(+f.v.value) };
+      const t = new Date(f.t.value).getTime(), kg = fromDisp(+f.v.value);
+      if (!t) return toast('Check the date');
+      if (!(kg >= 25 && kg <= 350)) return toast(`Enter a weight between ${fmtW(25, 0)} and ${fmtW(350, 0)}`);
+      const ref = state.weights.filter((x) => x.id !== w?.id).sort((a, b) => Math.abs(a.t - t) - Math.abs(b.t - t))[0];
+      if (ref && Math.abs(kg - ref.kg) / ref.kg > 0.1 && !confirm(`${fmtW(kg)} is a big jump from ${fmtW(ref.kg)} on ${fmtDate(ref.t)}. Save it anyway?`)) return;
+      const rec = { id: w?.id || store.uid(), t, kg };
       if (w) Object.assign(w, rec); else state.weights.push(rec);
       save(); closeSheet(); render(); toast('Weight saved');
     };
@@ -1112,12 +1325,33 @@ $('#csvFile').onchange = csvFileChosen;
 $('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') closeSheet(); });
 const hashTab = location.hash.slice(1);
 setTab(['home', 'history', 'trends', 'supplies', 'settings'].includes(hashTab) ? hashTab : 'home');
+
+// App-icon shortcuts open straight into a form (?add=shot, weight or checkin).
+const addParam = new URLSearchParams(location.search).get('add');
+if (addParam) {
+  history.replaceState(null, '', location.pathname + location.hash);
+  ({ shot: shotSheet, weight: weightSheet, checkin: checkinSheet })[addParam]?.();
+}
+
+// Another window or the installed app changed the log: take its copy, so this
+// one can't save over it with what it loaded earlier.
+window.addEventListener('storage', (e) => {
+  if (e.key !== null && e.key !== store.STORAGE_KEY) return;
+  state = store.load();
+  if ($('#sheet').open) closeSheet();
+  if (reporting()) renderReport(); else render();
+  toast('Updated from another window');
+});
 // Refresh the countdown each minute, but not while someone is reading the chart.
-setInterval(() => { if (tab === 'home' && !$('#sheet').open && $('#homeChart')?._sx == null) render(); }, 60e3);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('#sheet').open) render(); });
+setInterval(() => { if (tab === 'home' && !reporting() && !$('#sheet').open && $('#homeChart')?._sx == null) render(); }, 60e3);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !reporting() && !$('#sheet').open) render(); });
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW', e));
+  // The app opens from its saved copy and checks for a newer one in the background.
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (e.data?.type === 'updated') toast('New version ready', { label: 'Reload', fn: () => location.reload() });
+  });
 }
 if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
 updateReminderCache();

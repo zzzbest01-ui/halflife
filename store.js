@@ -94,15 +94,42 @@ export function load() {
   }
 }
 
+// Returns false when the browser refuses the write (storage full or blocked).
 export function save(state) {
-  localStorage.setItem(KEY, JSON.stringify(state));
+  const json = JSON.stringify(state);
+  try {
+    localStorage.setItem(KEY, json);
+    return true;
+  } catch (e) {
+    // Safety copies are the only thing here that can be given up to make room.
+    clearCopies();
+    try { localStorage.setItem(KEY, json); return true; } catch (e2) { console.error('Halflife: save failed', e2); return false; }
+  }
 }
 
-// Keeps a copy of the current data under a side key (e.g. before a restore).
-export function keepCopy(tag) {
+const copyKeys = () => Object.keys(localStorage).filter((k) => k.startsWith(KEY + '.'));
+const keyTime = (k) => +k.slice(k.lastIndexOf('.') + 1) || 0;
+
+// Keeps a copy of the current data under a side key (e.g. before a restore),
+// and only the newest few of those copies.
+export function keepCopy(tag, keep = 3) {
   const raw = localStorage.getItem(KEY);
-  if (raw) localStorage.setItem(`${KEY}.${tag}.${Date.now()}`, raw);
+  if (!raw) return;
+  try { localStorage.setItem(`${KEY}.${tag}.${Date.now()}`, raw); } catch (e) { console.warn('Halflife: no room for a safety copy', e); }
+  copyKeys().sort((a, b) => keyTime(b) - keyTime(a)).slice(keep).forEach((k) => localStorage.removeItem(k));
 }
+
+export function clearCopies() {
+  copyKeys().forEach((k) => localStorage.removeItem(k));
+}
+
+// Removes the log and every safety copy of it.
+export function eraseAll() {
+  clearCopies();
+  localStorage.removeItem(KEY);
+}
+
+export const STORAGE_KEY = KEY;
 
 export function parseImport(text) {
   const obj = JSON.parse(text);
