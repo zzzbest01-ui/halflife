@@ -1,5 +1,6 @@
+// Only touches caches named halflife-*: other apps on the same github.io origin share this cache storage.
 // Network first (so updates show up straight away), cache as the offline fallback.
-const CACHE = 'halflife-v1';
+const CACHE = 'halflife-v2';
 const META = 'halflife-meta';
 const ASSETS = ['./', 'index.html', 'styles.css', 'app.js', 'pk.js', 'chart.js', 'store.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
@@ -10,7 +11,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== META).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('halflife-') && k !== CACHE && k !== META).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });
@@ -22,7 +23,7 @@ self.addEventListener('fetch', (e) => {
     const cache = await caches.open(CACHE);
     try {
       const res = await Promise.race([
-        fetch(req),
+        fetch(req, { cache: 'no-cache' }), // revalidate, so a new version shows on the next open
         new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 4000)),
       ]);
       if (res.ok) cache.put(req, res.clone());

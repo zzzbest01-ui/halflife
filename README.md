@@ -24,6 +24,8 @@ A phone web app (PWA) for logging GLP-1 shots and estimating how much is in your
 | `store.js` | localStorage load/save/import |
 | `sw.js` | Offline cache (network first) and background shot-day check |
 
+`tests/scenarios.js` is an edge-case harness: with the local server running, open the app and run `(await import('./tests/scenarios.js')).run()` in the console. It loads 20 data sets (empty, overdue, future-dated, hostile backup file and so on), visits every tab and reports broken text, blank charts or errors. It restores your data afterwards.
+
 No build step and no dependencies. Bump `CACHE` in `sw.js` when you ship changes.
 
 ## Run locally

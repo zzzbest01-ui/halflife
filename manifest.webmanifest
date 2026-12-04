@@ -1,4 +1,5 @@
 {
+  "id": "./",
   "name": "Halflife",
   "short_name": "Halflife",
   "description": "Shot tracker with drug-level estimates",

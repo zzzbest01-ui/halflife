@@ -61,6 +61,7 @@ button.link { background: none; border: 0; color: var(--accent); padding: 0; cur
 .row { display: flex; gap: 10px; align-items: center; }
 .row > * { flex: 1; }
 .spread { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.spread > button { flex: none; white-space: nowrap; }
 .muted { color: var(--muted); }
 .small { font-size: 13px; }
 .alert { border-left: 4px solid var(--warn); }
@@ -145,6 +146,8 @@ textarea { min-height: 70px; resize: vertical; }
 
 #toast { position: fixed; left: 50%; bottom: calc(150px + env(safe-area-inset-bottom)); transform: translateX(-50%) translateY(20px); background: var(--card2); padding: 10px 16px; border-radius: 10px; opacity: 0; pointer-events: none; transition: 0.25s; z-index: 50; box-shadow: 0 4px 16px rgba(0,0,0,0.4); }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+#toast.has-action.show { pointer-events: auto; display: flex; gap: 14px; align-items: center; white-space: nowrap; }
+#toast button { background: none; border: 0; color: var(--accent); font-weight: 700; padding: 4px 2px; cursor: pointer; }
 .note { font-size: 13px; color: var(--muted); line-height: 1.5; }
 .planrow { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--grid); }
 .vialbar { height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; margin: 8px 0 4px; }
